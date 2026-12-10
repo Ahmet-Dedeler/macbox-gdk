@@ -12,22 +12,33 @@ cat <<'OBJC'
 //
 // UI (`MACBOX_FG_AUTO_UI=mask|off|zero-motion`, default mask): a title that
 // draws its UI into the presented image would have it warped by the
-// interpolator. `mask` interpolates the pre-UI images and shows, wherever
-// the current real frame's final image differs from its pre-UI image by more
-// than `MACBOX_FG_AUTO_UI_EPS` (default 0.02, a 5-tap cross), the real
-// frame's final pixel. `K_FG_PREUI` gives two pre-UI copies of the presented
-// texture around its first render pass since it was last presented: as it
-// was before that pass ("before", default: the scene, when compute or a copy
-// made it and the first render pass already draws UI) and as that pass left
-// it ("after": the scene, when a render pass upscales or resolves it);
+// interpolator. `mask` interpolates the pre-UI images and shows the real
+// frame's final pixel (the newest real frame, unwarped) wherever the UI mask
+// is set. `K_FG_PREUI` gives two pre-UI copies of the presented texture
+// around its first render pass since it was last presented: as it was before
+// that pass ("before", default: the scene, when compute or a copy made it and
+// the first render pass already draws UI) and as that pass left it ("after":
+// the scene, when a render pass upscales or resolves it);
 // `MACBOX_FG_AUTO_UI_PRE=before|after|auto` picks one (only that copy is
 // taken). `auto` takes both and falls back from "before" to "after" only when
 // "before" differs from the final image over more than 60% of it while
 // "after" differs over less than half that, for more than 2 s, and back when
 // "before" stays below 30% for 2 s (`fg_pre_update`); every switch resets the
-// interpolation history. `zero-motion` interpolates the final
-// images with zero motion wherever the previous and the current final pixel
-// are the same. `off` interpolates the final images as they are.
+// interpolation history.
+//
+// The mask (`fg_ui_prepare`), on 4x4-pixel blocks: a block is UI where any
+// channel of any of its pixels differs between the final and the pre-UI image
+// by more than `MACBOX_FG_AUTO_UI_EPS` (default 0.008, two 8-bit steps); it is
+// dilated by `MACBOX_FG_AUTO_UI_DILATE` pixels (default 6, rounded to blocks)
+// and held for `MACBOX_FG_AUTO_UI_HOLD` real frames after it was last seen
+// (default 8), so text edges, translucent boxes and fading UI are not warped.
+// Black rows at the top and bottom and black columns at the sides of the
+// final image (letterbox and pillarbox bars, `MACBOX_FG_AUTO_UI_BARS=0` turns
+// this off) are masked too. The interpolator gets zero motion under the mask
+// (`MACBOX_FG_AUTO_UI_ZM=0` turns this off), and the mask's edge is blended
+// over a few pixels. `zero-motion` interpolates the final images with zero
+// motion wherever the previous and the current final pixel are the same.
+// `off` interpolates the final images as they are.
 //
 // Motion units (`SNAP_CALIBRATE`, when `MACBOX_FG_AUTO_MV` is unset): while
 // calibrating no frame is interpolated; each present compares, on a coarse
@@ -55,10 +66,52 @@ static float fg_ui_eps(void)
     static float v = -1.0f;
     if (v < 0.0f) {
         const char *e = getenv("MACBOX_FG_AUTO_UI_EPS");
-        float x = e ? strtof(e, NULL) : 0.02f;
-        v = (isfinite(x) && x >= 0.0f && x <= 1.0f) ? x : 0.02f;
+        float x = e ? strtof(e, NULL) : 0.008f;
+        v = (isfinite(x) && x >= 0.0f && x <= 1.0f) ? x : 0.008f;
     }
     return v;
+}
+
+// An integer `MACBOX_FG_AUTO_UI_*` switch in [lo, hi], else `def`.
+static int fg_ui_env_int(const char *name, int def, int lo, int hi)
+{
+    const char *e = getenv(name);
+    if (!e || !*e) return def;
+    char *end = NULL;
+    long x = strtol(e, &end, 10);
+    return (end && end != e && x >= lo && x <= hi) ? (int)x : def;
+}
+
+// Mask dilation in 4x4 blocks (`MACBOX_FG_AUTO_UI_DILATE`, pixels).
+static int fg_ui_radius(void)
+{
+    static int r = -1;
+    if (r < 0) r = (fg_ui_env_int("MACBOX_FG_AUTO_UI_DILATE", 6, 0, 32) + 2) / 4;
+    return r;
+}
+
+// Real frames a block stays UI after it was last seen (`MACBOX_FG_AUTO_UI_HOLD`).
+static int fg_ui_hold(void)
+{
+    static int h = -1;
+    if (h < 0) h = fg_ui_env_int("MACBOX_FG_AUTO_UI_HOLD", 8, 0, 120);
+    return h;
+}
+
+// Zero motion under the mask (`MACBOX_FG_AUTO_UI_ZM`, default 1).
+static int fg_ui_zm(void)
+{
+    static int z = -1;
+    if (z < 0) z = fg_ui_env_int("MACBOX_FG_AUTO_UI_ZM", 1, 0, 1);
+    return z;
+}
+
+// Mask black bars (`MACBOX_FG_AUTO_UI_BARS`, default 1).
+static int fg_ui_bars_on(void)
+{
+    static int b = -1;
+    if (b < 0) b = fg_ui_env_int("MACBOX_FG_AUTO_UI_BARS", 1, 0, 1);
+    return b;
 }
 
 // The current snapshot came from `K_FG_SNAPSHOT`, and is a calibration one.
@@ -105,13 +158,34 @@ static int fg_cal_tries, fg_cal_waiting_said;
 static const char *const fg_cal_names[7] = { "zero", "px", "px,-", "uv", "uv,-", "ndc", "ndc,-" };
 static id<MTLBuffer> fg_cal_buf;
 static u64 fg_cal_seq;
-static id<MTLBuffer> fg_mask_cnt;
+// Per mask (64 slots): [0] blocks differing from the used copy, [1] from
+// the other copy, [2] blocks masked (dilated, held, bars).
+#define FG_UI_SLOTS 64u
+#define FG_UI_CNT 4u
+// Per slot: whether each block row ([0, 1024)) and column ([1024, 2048)) of
+// the final image has a pixel that is not black.
+#define FG_UI_LIT 2048u
+static id<MTLBuffer> fg_mask_cnt, fg_ui_lit, fg_ui_barbuf;
 static u64 fg_mask_seq;
 // `MACBOX_FG_AUTO_UI_PRE=auto`: since when the switch condition holds (ns, 0 not).
 static os_unfair_lock fg_pre_lock = OS_UNFAIR_LOCK_INIT;
 static u64 fg_pre_since;
+// The mask's blocks: detected this frame, the mask (R8), and per block the
+// real frames left to hold it (private buffer).
+static id<MTLTexture> fg_ui_det, fg_ui_mask;
+static u64 fg_ui_det_w, fg_ui_det_h, fg_ui_det_fmt, fg_ui_det_usage;
+static u64 fg_ui_mask_w, fg_ui_mask_h, fg_ui_mask_fmt, fg_ui_mask_usage;
+static id<MTLBuffer> fg_ui_age;
+static u64 fg_ui_age_n;
+static int fg_ui_age_fresh;
+// `fg_ui_prepare` encoded this frame's mask (under `submit_lock`).
+static int fg_ui_armed;
+// Bars last logged (pixels: top, bottom, left, right).
+static os_unfair_lock fg_ui_bar_lock = OS_UNFAIR_LOCK_INIT;
+static uint32_t fg_ui_bar_said[4];
 
 static id<MTLComputePipelineState> fg_cal_pso, fg_zm_pso;
+static id<MTLComputePipelineState> fg_ui_detect_pso, fg_ui_bars_pso, fg_ui_hold_pso, fg_ui_zero_pso;
 static id<MTLFunction> fg_mask_vs, fg_mask_fs;
 static int fg_auto_lib_failed;
 static struct { u64 fmt; __strong id<MTLRenderPipelineState> pipe; } fg_mask_pipes[4];
@@ -171,7 +245,106 @@ static int fg_auto_lib(void)
         @"    if (max(d.r, max(d.g, d.b)) <= a.eps) m.xy = float2(0.0f);\n"
         @"    out.write(m, gid);\n"
         @"}\n"
-        @"struct FgMaskArgs { float eps; uint slot; uint has_alt; uint pad; };\n"
+        @"struct FgUiArgs { float eps; uint has_alt; uint hold; uint bw; uint bh; uint radius; uint fresh; uint bars; };\n"
+        @"static inline float maxc(float3 v) { return max(v.r, max(v.g, v.b)); }\n"
+        @"kernel void fg_ui_detect(texture2d<float, access::read> fin [[texture(0)]],\n"
+        @"                         texture2d<float, access::read> pre [[texture(1)]],\n"
+        @"                         texture2d<float, access::read> alt [[texture(2)]],\n"
+        @"                         texture2d<float, access::write> det [[texture(3)]],\n"
+        @"                         constant FgUiArgs &a [[buffer(0)]],\n"
+        @"                         device atomic_uint *cnt [[buffer(1)]],\n"
+        @"                         device uint *lit [[buffer(2)]],\n"
+        @"                         uint2 gid [[thread_position_in_grid]])\n"
+        @"{\n"
+        @"    bool ui = false, ui2 = false;\n"
+        @"    if (gid.x < a.bw && gid.y < a.bh) {\n"
+        @"        uint2 hi = uint2(fin.get_width() - 1u, fin.get_height() - 1u);\n"
+        @"        float dm = 0.0f, da = 0.0f, l = 0.0f;\n"
+        @"        for (uint y = 0u; y < 4u; y++)\n"
+        @"            for (uint x = 0u; x < 4u; x++) {\n"
+        @"                uint2 p = min(gid * 4u + uint2(x, y), hi);\n"
+        @"                float3 f = fin.read(p).rgb;\n"
+        @"                dm = max(dm, maxc(fabs(f - pre.read(p).rgb)));\n"
+        @"                if (a.has_alt != 0u) da = max(da, maxc(fabs(f - alt.read(p).rgb)));\n"
+        @"                l = max(l, maxc(f));\n"
+        @"            }\n"
+        @"        ui = dm > a.eps;\n"
+        @"        ui2 = da > a.eps;\n"
+        @"        det.write(float4(ui ? 1.0f : 0.0f), gid);\n"
+        @"        if (a.bars != 0u && l > 0.012f) { lit[gid.y] = 1u; lit[1024u + gid.x] = 1u; }\n"
+        @"    }\n"
+        @"    uint n = simd_sum(ui ? 1u : 0u), n2 = simd_sum(ui2 ? 1u : 0u);\n"
+        @"    if (simd_is_first()) {\n"
+        @"        if (n) atomic_fetch_add_explicit(&cnt[0], n, memory_order_relaxed);\n"
+        @"        if (n2) atomic_fetch_add_explicit(&cnt[1], n2, memory_order_relaxed);\n"
+        @"    }\n"
+        @"}\n"
+        @"kernel void fg_ui_bars(constant FgUiArgs &a [[buffer(0)]],\n"
+        @"                       device const uint *lit [[buffer(2)]],\n"
+        @"                       device uint *bars [[buffer(3)]],\n"
+        @"                       uint tid [[thread_position_in_grid]])\n"
+        @"{\n"
+        @"    if (tid != 0u) return;\n"
+        @"    uint t = 0u, b = a.bh, l = 0u, r = a.bw;\n"
+        @"    if (a.bars != 0u) {\n"
+        @"        while (t < a.bh && lit[t] == 0u) t++;\n"
+        @"        while (b > t && lit[b - 1u] == 0u) b--;\n"
+        @"        while (l < a.bw && lit[1024u + l] == 0u) l++;\n"
+        @"        while (r > l && lit[1024u + r - 1u] == 0u) r--;\n"
+        @"        if (t > 0u && t + 2u < b) t++;\n"
+        @"        if (b < a.bh && b > t + 2u) b--;\n"
+        @"        if (l > 0u && l + 2u < r) l++;\n"
+        @"        if (r < a.bw && r > l + 2u) r--;\n"
+        @"    }\n"
+        @"    bars[0] = t; bars[1] = b; bars[2] = l; bars[3] = r;\n"
+        @"}\n"
+        @"kernel void fg_ui_hold(texture2d<float, access::read> det [[texture(0)]],\n"
+        @"                       texture2d<float, access::write> mask [[texture(1)]],\n"
+        @"                       constant FgUiArgs &a [[buffer(0)]],\n"
+        @"                       device atomic_uint *cnt [[buffer(1)]],\n"
+        @"                       device const uint *bars [[buffer(3)]],\n"
+        @"                       device uint *age [[buffer(4)]],\n"
+        @"                       uint2 gid [[thread_position_in_grid]])\n"
+        @"{\n"
+        @"    bool on = false;\n"
+        @"    if (gid.x < a.bw && gid.y < a.bh) {\n"
+        @"        int r = int(a.radius);\n"
+        @"        int2 hi = int2(int(a.bw) - 1, int(a.bh) - 1);\n"
+        @"        bool hit = false;\n"
+        @"        for (int dy = -r; dy <= r && !hit; dy++)\n"
+        @"            for (int dx = -r; dx <= r && !hit; dx++)\n"
+        @"                hit = det.read(uint2(clamp(int2(gid) + int2(dx, dy), int2(0), hi))).r > 0.5f;\n"
+        @"        uint i = gid.y * a.bw + gid.x;\n"
+        @"        uint g = a.fresh != 0u ? 0u : age[i];\n"
+        @"        g = hit ? a.hold + 1u : (g > 0u ? g - 1u : 0u);\n"
+        @"        age[i] = g;\n"
+        @"        bool bar = gid.y < bars[0] || gid.y >= bars[1] || gid.x < bars[2] || gid.x >= bars[3];\n"
+        @"        on = g > 0u || bar;\n"
+        @"        mask.write(float4(on ? 1.0f : 0.0f), gid);\n"
+        @"    }\n"
+        @"    uint n = simd_sum(on ? 1u : 0u);\n"
+        @"    if (simd_is_first() && n) atomic_fetch_add_explicit(&cnt[2], n, memory_order_relaxed);\n"
+        @"}\n"
+        @"struct FgUiZArgs { uint mw; uint mh; uint cw; uint ch; };\n"
+        @"kernel void fg_ui_zero(texture2d<float, access::read> mv [[texture(0)]],\n"
+        @"                       texture2d<float, access::read> mask [[texture(1)]],\n"
+        @"                       texture2d<float, access::write> out [[texture(2)]],\n"
+        @"                       constant FgUiZArgs &a [[buffer(0)]],\n"
+        @"                       uint2 gid [[thread_position_in_grid]])\n"
+        @"{\n"
+        @"    if (gid.x >= a.mw || gid.y >= a.mh) return;\n"
+        @"    float2 c2b = float2(a.cw, a.ch) / float2(a.mw, a.mh) * 0.25f;\n"
+        @"    uint2 hi = uint2(mask.get_width() - 1u, mask.get_height() - 1u);\n"
+        @"    float4 m = mv.read(gid);\n"
+        @"    float2 lo = float2(gid) * c2b, up = (float2(gid) + 1.0f) * c2b;\n"
+        @"    uint2 b0 = min(uint2(lo), hi), b1 = min(uint2(max(up - 0.001f, lo)), hi);\n"
+        @"    bool on = false;\n"
+        @"    for (uint y = b0.y; y <= b1.y && !on; y++)\n"
+        @"        for (uint x = b0.x; x <= b1.x && !on; x++) on = mask.read(uint2(x, y)).r > 0.5f;\n"
+        @"    if (on) m.xy = float2(0.0f);\n"
+        @"    out.write(m, gid);\n"
+        @"}\n"
+        @"struct FgMaskArgs { uint soft; uint pad0; uint pad1; uint pad2; };\n"
         @"vertex float4 fg_mask_vertex(uint vid [[vertex_id]]) {\n"
         @"    float2 p = float2((vid << 1) & 2, vid & 2);\n"
         @"    return float4(p * 2.0f - 1.0f, 0.0f, 1.0f);\n"
@@ -179,33 +352,16 @@ static int fg_auto_lib(void)
         @"fragment float4 fg_mask_fragment(float4 pos [[position]],\n"
         @"                                 texture2d<float, access::read> interp [[texture(0)]],\n"
         @"                                 texture2d<float, access::read> fin [[texture(1)]],\n"
-        @"                                 texture2d<float, access::read> pre [[texture(2)]],\n"
-        @"                                 texture2d<float, access::read> alt [[texture(3)]],\n"
-        @"                                 constant FgMaskArgs &a [[buffer(0)]],\n"
-        @"                                 device atomic_uint *cnt [[buffer(1)]])\n"
+        @"                                 texture2d<float> mask [[texture(2)]],\n"
+        @"                                 constant FgMaskArgs &a [[buffer(0)]])\n"
         @"{\n"
         @"    uint2 p = uint2(pos.xy);\n"
-        @"    int2 hi = int2(fin.get_width() - 1u, fin.get_height() - 1u);\n"
-        @"    int2 taps[5] = { int2(0, 0), int2(1, 0), int2(-1, 0), int2(0, 1), int2(0, -1) };\n"
-        @"    bool ui = false;\n"
-        @"    for (int t = 0; t < 5 && !ui; t++) {\n"
-        @"        uint2 q = uint2(clamp(int2(p) + taps[t], int2(0), hi));\n"
-        @"        float3 d = fabs(fin.read(q).rgb - pre.read(q).rgb);\n"
-        @"        ui = max(d.r, max(d.g, d.b)) > a.eps;\n"
-        @"    }\n"
-        @"    if (((p.x | p.y) & 3u) == 0u) {\n"
-        @"        if (ui) atomic_fetch_add_explicit(&cnt[a.slot * 2u], 1u, memory_order_relaxed);\n"
-        @"        if (a.has_alt != 0u) {\n"
-        @"            bool ui2 = false;\n"
-        @"            for (int t = 0; t < 5 && !ui2; t++) {\n"
-        @"                uint2 q = uint2(clamp(int2(p) + taps[t], int2(0), hi));\n"
-        @"                float3 d = fabs(fin.read(q).rgb - alt.read(q).rgb);\n"
-        @"                ui2 = max(d.r, max(d.g, d.b)) > a.eps;\n"
-        @"            }\n"
-        @"            if (ui2) atomic_fetch_add_explicit(&cnt[a.slot * 2u + 1u], 1u, memory_order_relaxed);\n"
-        @"        }\n"
-        @"    }\n"
-        @"    return ui ? fin.read(p) : interp.read(p);\n"
+        @"    constexpr sampler s(coord::pixel, filter::linear, address::clamp_to_edge);\n"
+        @"    uint2 hi = uint2(mask.get_width() - 1u, mask.get_height() - 1u);\n"
+        @"    float m = a.soft != 0u ? mask.sample(s, pos.xy * 0.25f).r : mask.read(min(p / 4u, hi)).r;\n"
+        @"    if (m <= 0.0f) return interp.read(p);\n"
+        @"    if (m >= 1.0f) return fin.read(p);\n"
+        @"    return mix(interp.read(p), fin.read(p), m);\n"
         @"}\n";
     NSError *err = nil;
     id<MTLLibrary> lib = [device newLibraryWithSource:src options:nil error:&err];
@@ -213,19 +369,34 @@ static int fg_auto_lib(void)
     id<MTLFunction> zm = lib ? [lib newFunctionWithName:@"fg_zero_static"] : nil;
     fg_cal_pso = cal ? [device newComputePipelineStateWithFunction:cal error:&err] : nil;
     fg_zm_pso = zm ? [device newComputePipelineStateWithFunction:zm error:&err] : nil;
+    id<MTLFunction> ud = lib ? [lib newFunctionWithName:@"fg_ui_detect"] : nil;
+    id<MTLFunction> ub = lib ? [lib newFunctionWithName:@"fg_ui_bars"] : nil;
+    id<MTLFunction> uh = lib ? [lib newFunctionWithName:@"fg_ui_hold"] : nil;
+    id<MTLFunction> uz = lib ? [lib newFunctionWithName:@"fg_ui_zero"] : nil;
+    fg_ui_detect_pso = ud ? [device newComputePipelineStateWithFunction:ud error:&err] : nil;
+    fg_ui_bars_pso = ub ? [device newComputePipelineStateWithFunction:ub error:&err] : nil;
+    fg_ui_hold_pso = uh ? [device newComputePipelineStateWithFunction:uh error:&err] : nil;
+    fg_ui_zero_pso = uz ? [device newComputePipelineStateWithFunction:uz error:&err] : nil;
     fg_mask_vs = lib ? [lib newFunctionWithName:@"fg_mask_vertex"] : nil;
     fg_mask_fs = lib ? [lib newFunctionWithName:@"fg_mask_fragment"] : nil;
     fg_cal_buf = [device newBufferWithLength:sizeof(float) * 8 * FG_CAL_GW * FG_CAL_GH * FG_CAL_SLOTS
                                      options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-    fg_mask_cnt = [device newBufferWithLength:sizeof(uint32_t) * 128
+    fg_mask_cnt = [device newBufferWithLength:sizeof(uint32_t) * FG_UI_CNT * FG_UI_SLOTS
                                       options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-    if (!fg_cal_pso || !fg_zm_pso || !fg_mask_vs || !fg_mask_fs || !fg_cal_buf || !fg_mask_cnt) {
+    fg_ui_lit = [device newBufferWithLength:sizeof(uint32_t) * FG_UI_LIT * FG_UI_SLOTS
+                                    options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+    fg_ui_barbuf = [device newBufferWithLength:sizeof(uint32_t) * 4 * FG_UI_SLOTS
+                                       options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
+    if (!fg_cal_pso || !fg_zm_pso || !fg_mask_vs || !fg_mask_fs || !fg_cal_buf || !fg_mask_cnt
+        || !fg_ui_detect_pso || !fg_ui_bars_pso || !fg_ui_hold_pso || !fg_ui_zero_pso || !fg_ui_lit || !fg_ui_barbuf) {
         fg_auto_lib_failed = 1;
         fprintf(stderr, "macbox_metal: fg auto: helper shaders failed: %s\n", err.localizedDescription.UTF8String ?: "?");
         return 0;
     }
     make_resident(fg_cal_buf);
     make_resident(fg_mask_cnt);
+    make_resident(fg_ui_lit);
+    make_resident(fg_ui_barbuf);
     return 1;
 }
 
@@ -477,24 +648,146 @@ static void fg_pre_update(int kind, double used, double other)
     }
 }
 
-// `MACBOX_FG_AUTO_UI=mask`: `out` = `fin` where it differs from `pre` (the
-// real frame's UI), else `interp`; `pre` is pre-UI copy `kind` (1 after, 2
-// before), `alt` (or nil) the other one, measured too. Logs the UI's share
-// now and then.
-static int fg_mask_encode(id<MTLCommandBuffer> cb, id<MTLTexture> interp, id<MTLTexture> fin, id<MTLTexture> pre,
-                          id<MTLTexture> alt, int kind, id<MTLTexture> out)
+// `MACBOX_FG_AUTO_UI=mask`, before the interpolator: this frame's UI mask
+// from the final image `fin` against pre-UI copy `pre` (`kind` 1 after, 2
+// before; `alt`, or nil, the other copy, measured for the log), dilated,
+// held and with the black bars (see the top), and in `*motion` the motion
+// to interpolate with: `mv`, or a copy of it with zero motion under the mask
+// (`mv_usage`: the interpolator's motion texture usage). 0: no mask.
+static int fg_ui_prepare(id<MTLCommandBuffer> cb, id<MTLTexture> fin, id<MTLTexture> pre, id<MTLTexture> alt, int kind,
+                         id<MTLTexture> mv, MTLTextureUsage mv_usage, NSMutableArray *retain, id<MTLTexture> *motion)
 {
-    if (!interp || !fin || !pre || !out || fin.width != pre.width || fin.height != pre.height
-        || out.width != fin.width || out.height != fin.height || kind < 1 || kind > 2)
+    fg_ui_armed = 0;
+    *motion = mv;
+    if (!fin || !pre || fin.width != pre.width || fin.height != pre.height || kind < 1 || kind > 2 || !fg_auto_lib())
         return 0;
     if (alt && (alt.width != fin.width || alt.height != fin.height)) alt = nil;
+    NSUInteger bw = (fin.width + 3) / 4, bh = (fin.height + 3) / 4;
+    MTLTextureUsage bu = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> det = mfx_ensure_private_tex(&fg_ui_det, &fg_ui_det_w, &fg_ui_det_h, &fg_ui_det_fmt, &fg_ui_det_usage,
+                                                bw, bh, MTLPixelFormatR8Unorm, bu, retain);
+    id<MTLTexture> mask = mfx_ensure_private_tex(&fg_ui_mask, &fg_ui_mask_w, &fg_ui_mask_h, &fg_ui_mask_fmt, &fg_ui_mask_usage,
+                                                 bw, bh, MTLPixelFormatR8Unorm, bu, retain);
+    if (!fg_ui_age || fg_ui_age_n != (u64)(bw * bh)) {
+        if (fg_ui_age) {
+            [retain addObject:fg_ui_age];
+            unmake_resident(fg_ui_age);
+        }
+        fg_ui_age = [device newBufferWithLength:sizeof(uint32_t) * bw * bh
+                                        options:MTLResourceStorageModePrivate | MTLResourceHazardTrackingModeUntracked];
+        if (fg_ui_age) make_resident(fg_ui_age);
+        fg_ui_age_n = (u64)(bw * bh);
+        fg_ui_age_fresh = 1;
+    }
+    id<MTLTexture> zm = nil;
+    if (mv && fg_ui_zm())
+        zm = mfx_ensure_private_tex(&fg_motion_zm, &fg_zm_w, &fg_zm_h, &fg_zm_fmt, &fg_zm_usage,
+                                    mv.width, mv.height, mv.pixelFormat, bu | mv_usage, retain);
+    if (!det || !mask || !fg_ui_age) return 0;
+    commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
+    u64 seq = ++fg_mask_seq;
+    uint32_t slot = (uint32_t)(seq % FG_UI_SLOTS);
+    uint32_t *cnt = (uint32_t *)fg_mask_cnt.contents + slot * FG_UI_CNT;
+    memset(cnt, 0, sizeof(uint32_t) * FG_UI_CNT);
+    int bars = fg_ui_bars_on() && bw <= 1024 && bh <= 1024;
+    if (bars) memset((uint32_t *)fg_ui_lit.contents + slot * FG_UI_LIT, 0, sizeof(uint32_t) * FG_UI_LIT);
+    struct { float eps; uint32_t has_alt, hold, bw, bh, radius, fresh, bars; } args = {
+        fg_ui_eps(), alt ? 1u : 0u, (uint32_t)fg_ui_hold(), (uint32_t)bw, (uint32_t)bh,
+        (uint32_t)fg_ui_radius(), fg_ui_age_fresh ? 1u : 0u, bars ? 1u : 0u
+    };
+    fg_ui_age_fresh = 0;
+    NSUInteger cnt_off = sizeof(uint32_t) * FG_UI_CNT * slot;
+    NSUInteger lit_off = sizeof(uint32_t) * FG_UI_LIT * slot;
+    NSUInteger bar_off = sizeof(uint32_t) * 4 * slot;
+    MTLSize tg = MTLSizeMake(16, 16, 1), grid = MTLSizeMake((bw + 15) / 16, (bh + 15) / 16, 1);
+    id<MTLComputeCommandEncoder> c = [cb computeCommandEncoder];
+    [c waitForFence:fence];
+    [c setBytes:&args length:sizeof(args) atIndex:0];
+    [c setBuffer:fg_mask_cnt offset:cnt_off atIndex:1];
+    [c setBuffer:fg_ui_lit offset:lit_off atIndex:2];
+    [c setBuffer:fg_ui_barbuf offset:bar_off atIndex:3];
+    [c setBuffer:fg_ui_age offset:0 atIndex:4];
+    [c setComputePipelineState:fg_ui_detect_pso];
+    [c setTexture:fin atIndex:0];
+    [c setTexture:pre atIndex:1];
+    [c setTexture:alt ? alt : pre atIndex:2];
+    [c setTexture:det atIndex:3];
+    [c dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    [c memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
+    [c setComputePipelineState:fg_ui_bars_pso];
+    [c dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)];
+    [c memoryBarrierWithScope:MTLBarrierScopeBuffers];
+    [c setComputePipelineState:fg_ui_hold_pso];
+    [c setTexture:det atIndex:0];
+    [c setTexture:mask atIndex:1];
+    [c dispatchThreadgroups:grid threadsPerThreadgroup:tg];
+    if (zm) {
+        [c memoryBarrierWithScope:MTLBarrierScopeTextures];
+        struct { uint32_t mw, mh, cw, ch; } za = { (uint32_t)mv.width, (uint32_t)mv.height, (uint32_t)fin.width, (uint32_t)fin.height };
+        [c setComputePipelineState:fg_ui_zero_pso];
+        [c setBytes:&za length:sizeof(za) atIndex:0];
+        [c setTexture:mv atIndex:0];
+        [c setTexture:mask atIndex:1];
+        [c setTexture:zm atIndex:2];
+        [c dispatchThreadgroups:MTLSizeMake((mv.width + 15) / 16, (mv.height + 15) / 16, 1) threadsPerThreadgroup:tg];
+        *motion = zm;
+    }
+    [c updateFence:fence];
+    [c endEncoding];
+    fg_ui_armed = 1;
+
+    id<MTLBuffer> cntb = fg_mask_cnt, barb = fg_ui_barbuf;
+    double blocks = (double)bw * (double)bh;
+    float eps = fg_ui_eps();
+    u64 missing = fg_preui_missing;
+    int say = seq == 1 || seq % 600 == 0, has_alt = alt != nil, k = kind - 1;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+        if (done.status != MTLCommandBufferStatusCompleted) return;
+        const uint32_t *n = (const uint32_t *)cntb.contents + slot * FG_UI_CNT;
+        double used = (double)n[0] / blocks;
+        double other = has_alt ? (double)n[1] / blocks : -1.0;
+        double masked = (double)n[2] / blocks;
+        fg_pre_update(k, used, other);
+        const uint32_t *br = (const uint32_t *)barb.contents + slot * 4;
+        uint32_t px[4] = { br[0] * 4u, (uint32_t)(bh - br[1]) * 4u, br[2] * 4u, (uint32_t)(bw - br[3]) * 4u };
+        if (bars) {
+            static _Atomic int bar_lines;
+            os_unfair_lock_lock(&fg_ui_bar_lock);
+            int change = 0;
+            for (int i = 0; i < 4; i++) {
+                int was = fg_ui_bar_said[i] > 0, is = px[i] > 0;
+                int d = (int)px[i] - (int)fg_ui_bar_said[i];
+                if (was != is || d > 16 || d < -16) change = 1;
+            }
+            if (change) memcpy(fg_ui_bar_said, px, sizeof(px));
+            os_unfair_lock_unlock(&fg_ui_bar_lock);
+            if (change && atomic_fetch_add(&bar_lines, 1) < 32)
+                fprintf(stderr, "macbox_metal: fg auto: ui black bars top=%u bottom=%u left=%u right=%u px (masked, zero motion under them; masked frame %llu)\n",
+                        px[0], px[1], px[2], px[3], (unsigned long long)seq);
+        }
+        static _Atomic int lines;
+        if (!say || atomic_fetch_add(&lines, 1) >= 64) return;
+        char o[48] = "not copied";
+        if (has_alt) snprintf(o, sizeof(o), "%.1f%%", other * 100.0);
+        fprintf(stderr, "macbox_metal: fg auto: ui mask coverage %.1f%% with the copy %s the first pass (%s: %s), masked %.1f%% "
+                "(eps=%.3f dilate=%d px hold=%d frames zero-motion=%d bars=%d, masked frame %llu, %llu frames without a pre-UI image)\n",
+                used * 100.0, fg_pre_names[k], fg_pre_names[1 - k], o, masked * 100.0, eps, fg_ui_radius() * 4, fg_ui_hold(),
+                fg_ui_zm(), bars, (unsigned long long)seq, (unsigned long long)missing);
+    }];
+    return 1;
+}
+
+// `MACBOX_FG_AUTO_UI=mask`, after the interpolator: `out` = the interpolated
+// pre-UI image `interp` with the real frame's final image `fin` under the
+// mask `fg_ui_prepare` made (blended over its edge when it is dilated).
+static int fg_ui_composite(id<MTLCommandBuffer> cb, id<MTLTexture> interp, id<MTLTexture> fin, id<MTLTexture> out)
+{
+    if (!fg_ui_armed || !interp || !fin || !out || !fg_ui_mask || out.width != fin.width || out.height != fin.height)
+        return 0;
+    fg_ui_armed = 0;
     id<MTLRenderPipelineState> pipe = fg_mask_pipe(out.pixelFormat);
     if (!pipe) return 0;
-    u64 seq = ++fg_mask_seq;
-    uint32_t slot = (uint32_t)(seq & 63u);
-    ((uint32_t *)fg_mask_cnt.contents)[slot * 2u] = 0;
-    ((uint32_t *)fg_mask_cnt.contents)[slot * 2u + 1u] = 0;
-    struct { float eps; uint32_t slot, has_alt, pad; } args = { fg_ui_eps(), slot, alt ? 1u : 0u, 0u };
+    struct { uint32_t soft, pad[3]; } args = { fg_ui_radius() > 0 ? 1u : 0u, { 0, 0, 0 } };
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
     rp.colorAttachments[0].texture = out;
     rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
@@ -504,31 +797,11 @@ static int fg_mask_encode(id<MTLCommandBuffer> cb, id<MTLTexture> interp, id<MTL
     [r setRenderPipelineState:pipe];
     [r setFragmentTexture:interp atIndex:0];
     [r setFragmentTexture:fin atIndex:1];
-    [r setFragmentTexture:pre atIndex:2];
-    [r setFragmentTexture:alt ? alt : pre atIndex:3];
+    [r setFragmentTexture:fg_ui_mask atIndex:2];
     [r setFragmentBytes:&args length:sizeof(args) atIndex:0];
-    [r setFragmentBuffer:fg_mask_cnt offset:0 atIndex:1];
     [r drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [r updateFence:fence afterStages:MTLRenderStageFragment];
     [r endEncoding];
-    id<MTLBuffer> cnt = fg_mask_cnt;
-    double samples = (double)((out.width + 3) / 4) * (double)((out.height + 3) / 4);
-    float eps = fg_ui_eps();
-    u64 missing = fg_preui_missing;
-    int say = seq == 1 || seq % 600 == 0, has_alt = alt != nil, k = kind - 1;
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-        if (done.status != MTLCommandBufferStatusCompleted) return;
-        const uint32_t *n = (const uint32_t *)cnt.contents;
-        double used = (double)n[slot * 2u] / samples;
-        double other = has_alt ? (double)n[slot * 2u + 1u] / samples : -1.0;
-        fg_pre_update(k, used, other);
-        static _Atomic int lines;
-        if (!say || atomic_fetch_add(&lines, 1) >= 64) return;
-        char o[48] = "not copied";
-        if (has_alt) snprintf(o, sizeof(o), "%.1f%%", other * 100.0);
-        fprintf(stderr, "macbox_metal: fg auto: ui mask coverage %.1f%% with the copy %s the first pass (%s: %s; eps=%.3f, masked frame %llu, %llu frames without a pre-UI image)\n",
-                used * 100.0, fg_pre_names[k], fg_pre_names[1 - k], o, eps, (unsigned long long)seq, (unsigned long long)missing);
-    }];
     return 1;
 }
 OBJC

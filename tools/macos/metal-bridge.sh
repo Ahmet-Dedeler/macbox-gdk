@@ -4007,11 +4007,16 @@ static NTSTATUS present(void *p)
                                 [fg_blit updateFence:fence];
                                 [fg_blit endEncoding];
                                 if (zm_c && !fg_zm_encode(cb_interp, fg_prev_color, cur_c, fg_motion_snap, zm_c)) zm_c = nil;
+                                // The UI mask, and motion with zero motion under it.
+                                id<MTLTexture> ui_mv = fg_motion_snap;
+                                if (cur_kind)
+                                    fg_ui_prepare(cb_interp, fin_c, cur_c, fg_alt >= 0 ? fg_preui_tex[fg_alt] : nil, cur_kind,
+                                                  fg_motion_snap, fg.motionTextureUsage, fg_retain, &ui_mv);
 
                                 fg.colorTexture = cur_c;
                                 fg.prevColorTexture = fg_prev_color;
                                 fg.depthTexture = fg_depth_r32f;
-                                fg.motionTexture = zm_c ? zm_c : fg_motion_snap;
+                                fg.motionTexture = zm_c ? zm_c : ui_mv;
                                 fg.uiTexture = nil;
                                 fg.uiTextureComposited = NO;
                                 fg.outputTexture = out_c;
@@ -4037,7 +4042,7 @@ static NTSTATUS present(void *p)
                                 fg_need_reset = 0;
                                 // The interpolated pre-UI image with the real frame's UI.
                                 id<MTLTexture> shown_c = out_c;
-                                if (cur_kind && fg_mask_encode(cb_interp, out_c, fin_c, cur_c, fg_alt >= 0 ? fg_preui_tex[fg_alt] : nil, cur_kind, comp_c))
+                                if (cur_kind && fg_ui_composite(cb_interp, out_c, fin_c, comp_c))
                                     shown_c = comp_c;
 
                                 u64 fg_seq = ++fg_interp_count;
@@ -4291,11 +4296,16 @@ static NTSTATUS present(void *p)
                                         MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | fg.motionTextureUsage, fg_retain);
                                     if (zm_c && !fg_zm_encode(cb_interp, fg_prev_color, cur_c, fg_motion_snap, zm_c)) zm_c = nil;
                                 }
+                                // The UI mask, and motion with zero motion under it.
+                                id<MTLTexture> ui_mv = fg_motion_snap;
+                                if (cur_kind)
+                                    fg_ui_prepare(cb_interp, src, cur_c, fg_alt >= 0 ? fg_preui_tex[fg_alt] : nil, cur_kind,
+                                                  fg_motion_snap, fg.motionTextureUsage, fg_retain, &ui_mv);
 
                                 fg.colorTexture = cur_c;
                                 fg.prevColorTexture = fg_prev_color;
                                 fg.depthTexture = fg_depth_r32f;
-                                fg.motionTexture = zm_c ? zm_c : fg_motion_snap;
+                                fg.motionTexture = zm_c ? zm_c : ui_mv;
                                 fg.uiTexture = nil;
                                 fg.uiTextureComposited = NO;
                                 fg.outputTexture = out_c;
@@ -4327,7 +4337,7 @@ static NTSTATUS present(void *p)
                                     id<MTLTexture> comp_c = mfx_ensure_private_tex(
                                         &fg_comp_ring[0], &fg_comp_w[0], &fg_comp_h[0], &fg_comp_fmt[0], &fg_comp_usage[0],
                                         out_w, out_h, src.pixelFormat, MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget, fg_retain);
-                                    if (comp_c && fg_mask_encode(cb_interp, out_c, src, cur_c, fg_alt >= 0 ? fg_preui_tex[fg_alt] : nil, cur_kind, comp_c))
+                                    if (comp_c && fg_ui_composite(cb_interp, out_c, src, comp_c))
                                         shown_c = comp_c;
                                 }
 
