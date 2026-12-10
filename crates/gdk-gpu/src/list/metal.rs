@@ -385,6 +385,10 @@ pub(crate) struct Recording {
     /// Per-resource compute barrier wave planner (`MACBOX_METAL_WAVE_PLAN`, on by default).
     wave_plan: bool,
     wave: ComputeWave,
+    /// `MACBOX_FG_AUTO=1` (`crate::fg_auto`): the open pass's targets, and
+    /// the draws recorded in it.
+    fg_pass: Option<crate::fg_auto::Pass>,
+    fg_draws: u32,
 }
 
 fn wave_plan_enabled() -> bool {
@@ -1120,6 +1124,17 @@ impl Recording {
     fn end_pass(&mut self) {
         if self.pass.take().is_some() {
             self.current.stream.end_pass();
+            if let Some(mut p) = self.fg_pass.take() {
+                p.draws = std::mem::take(&mut self.fg_draws);
+                p.viewport = self.viewports.first().map(|v| [v[0], v[1], v[2], v[3]]);
+                let act = crate::fg_auto::pass_ended(crate::frame::current(), &p);
+                if let Some(s) = act.snap {
+                    self.current.stream.fg_snapshot(s.depth, s.motion, s.size, s.mv_scale, s.camera, s.flags);
+                }
+                if let Some(u) = act.preui {
+                    self.current.stream.fg_preui(u.texture, u.size, u.flags);
+                }
+            }
             self.reset_pass_state();
         }
     }
@@ -1148,6 +1163,9 @@ impl Recording {
         let first = a.slice;
         let layered = c.slice_count > 1 && c.tex.kind != crate::metal::texture::kind::THREE;
         if c.depth {
+            if c.flags & 1 != 0 && crate::fg_auto::enabled() {
+                crate::fg_auto::note_depth_clear(c.tex.handle, c.dval);
+            }
             let has_stencil = format::has_stencil(c.tex.format);
             let emit = |stream: &mut crate::metal::Stream, base: Attachment, layers: u32| {
                 let d = Attachment { load: if c.flags & 1 != 0 { 1 } else { 0 }, ..base };
@@ -2305,6 +2323,9 @@ impl Recording {
             }
         }
         self.end_pass();
+        let fg_on = crate::fg_auto::enabled();
+        let mut fg_colors = Vec::new();
+        let mut fg_depth = None;
         let mut color_meta: Vec<Option<(Attachment, Arc<MetalTexture>, u32, u64)>> = Vec::with_capacity(self.colors.len());
         let mut size = (0, 0);
         let mut layers = u32::MAX;
@@ -2319,6 +2340,9 @@ impl Recording {
                     layers = layers.min(eff_layers);
                     t.written.store(crate::frame::current(), Ordering::Relaxed);
                     crate::metal::texture::note_target(&t);
+                    if fg_on {
+                        fg_colors.push(fg_target(&a, &t, dims));
+                    }
                     if crate::texback::wanted(res) {
                         back_colors.push(res);
                     }
@@ -2342,6 +2366,9 @@ impl Recording {
         }
         let mut depth = depth.map(|(mut a, t, dims, slice_count, view_format, stencil, writes)| {
             size = smallest(size, dims);
+            if fg_on {
+                fg_depth = Some(fg_target(&a, &t, dims));
+            }
             let eff_layers = if t.kind == crate::metal::texture::kind::THREE && a.slice > 0 { 1 } else { slice_count };
             layers = layers.min(eff_layers);
             if !writes {
@@ -2458,6 +2485,13 @@ impl Recording {
         }
         self.sync_dirty_shadows();
         self.flush_compute_wave();
+        // `MACBOX_FG_AUTO=1`: the presented texture as it is before its first
+        // render pass since the last present (after the compute work above).
+        if fg_on
+            && let Some(u) = crate::fg_auto::pass_begins(&fg_colors)
+        {
+            self.current.stream.fg_preui(u.texture, u.size, u.flags);
+        }
         self.current.stream.pass(
             &colors,
             depth.as_ref().map(|&(d, dval, _)| (d, dval)),
@@ -2468,6 +2502,17 @@ impl Recording {
         );
         self.pass = Some(key);
         self.reset_pass_state();
+        if fg_on {
+            let depth_clear = depth.as_ref().and_then(|&(d, dval, _)| (d.load == 1).then_some(dval));
+            self.fg_pass = Some(crate::fg_auto::Pass {
+                colors: fg_colors,
+                depth: fg_depth,
+                depth_clear,
+                draws: 0,
+                viewport: None,
+            });
+            self.fg_draws = 0;
+        }
         true
     }
 
@@ -2480,6 +2525,18 @@ impl Recording {
     /// expands per-vertex input-layout rectangle buffers (`p.rect_inputs`) into shared
     /// Metal staging buffers for a triangle-list draw of `rects * 6` vertices from 0.
     fn bind_draw_rects(
+        &mut self,
+        expand: Option<(u32, u32, Option<(u64, bool, i32)>)>,
+    ) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
+        let p = self.bind_draw_rects_inner(expand);
+        // `MACBOX_FG_AUTO=1`: every draw of the pass, rectangle lists too.
+        if p.is_some() && self.fg_pass.is_some() {
+            self.fg_draws = self.fg_draws.saturating_add(1);
+        }
+        p
+    }
+
+    fn bind_draw_rects_inner(
         &mut self,
         expand: Option<(u32, u32, Option<(u64, bool, i32)>)>,
     ) -> Option<&'static crate::pipeline::metal::MetalPipeline> {
@@ -2702,6 +2759,21 @@ fn view_level_and_slice(words: &[u32; 7], depth: bool) -> (u32, u32) {
 /// Render target and depth views refused for naming a level or slice their
 /// texture has not (a pass with one faults the GPU).
 static OUT_OF_RANGE_VIEWS: AtomicU64 = AtomicU64::new(0);
+
+/// A pass attachment as `crate::fg_auto` sees it.
+fn fg_target(a: &Attachment, t: &MetalTexture, dims: (u32, u32)) -> crate::fg_auto::Target {
+    crate::fg_auto::Target {
+        handle: t.handle,
+        w: dims.0,
+        h: dims.1,
+        fmt: t.format,
+        plain: a.level == 0
+            && a.slice == 0
+            && t.kind == crate::metal::texture::kind::TWO
+            && t.samples <= 1
+            && dims == (t.width, t.height),
+    }
+}
 
 fn attachment(r: &RtvRecord, depth: bool) -> Option<(Attachment, Arc<MetalTexture>, (u32, u32), u32, u64)> {
     let t = crate::metal::texture::texture(r.resource)?;

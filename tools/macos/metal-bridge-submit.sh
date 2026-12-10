@@ -407,6 +407,18 @@ static NTSTATUS submit(void *p)
             rfence_armed = 0; \
             render_barrier_pending = 0; \
         } while (0)
+#define FG_SNAP_RUN(req_) do { \
+            struct fg_snap_plan _fgp; \
+            if (!cb_retain) cb_retain = [NSMutableArray new]; \
+            if (fg_snap_prepare(&(req_), cb_retain, &_fgp)) { \
+                ERR_AUX_COMPUTE("aux:fg-snap"); \
+                COMPUTE \
+                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures]; \
+                fg_snap_encode(compute, &(req_), &_fgp); \
+                RESET_COMPUTE_CACHE(); \
+                GPROF_TAG(3); \
+            } \
+        } while (0)
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
         // instead of per-call `setBytes:`.
@@ -2099,6 +2111,99 @@ static NTSTATUS submit(void *p)
                 compute_dirty = 0;
                 break;
             }
+            case K_FG_SNAPSHOT: {
+                // `MACBOX_FG_AUTO=1`: the depth and velocity targets of the render
+                // pass that just ended, for live frame interpolation without the
+                // title's upscaler. Never fails the stream: a snapshot it cannot
+                // take only leaves frame generation idle for this frame.
+                if (len != 8 || !mfx_fg_enabled || !mfx_fg_ok) break;
+                id<MTLTexture> depth_tex = o[0] ? OBJ(o[0]) : nil;
+                id<MTLTexture> motion_tex = o[1] ? OBJ(o[1]) : nil;
+                if (!depth_tex || !motion_tex) break;
+                MTLPixelFormat mf = motion_tex.pixelFormat;
+                struct fg_snap_req req = {
+                    .depth = depth_tex,
+                    .motion = motion_tex,
+                    .in_w = (NSUInteger)(o[2] & 0xffffffffull),
+                    .in_h = (NSUInteger)(o[2] >> 32),
+                    .mv_sx = as_float(o[3] & 0xffffffffull),
+                    .mv_sy = as_float(o[3] >> 32),
+                    .near_p = as_float(o[4] & 0xffffffffull),
+                    .far_p = as_float(o[4] >> 32),
+                    .fov = as_float(o[5] & 0xffffffffull),
+                    .dt = as_float(o[5] >> 32),
+                    .depth_rev = (o[6] & 1ull) != 0,
+                    .reset = (o[6] & 2ull) != 0,
+                    .mv_decode = (o[6] & 4ull) != 0,
+                    // MTLFXFrameInterpolator takes float motion: other formats are
+                    // converted while they are copied.
+                    .snap_mfmt = (mf == MTLPixelFormatRG16Float || mf == MTLPixelFormatRG32Float)
+                        ? MTLPixelFormatInvalid : MTLPixelFormatRG16Float,
+                };
+                req.is_auto = 1;
+                if ((o[6] & 8ull) && !fg_mv_scale_custom) {
+                    // Motion units unknown: calibrate (`fg_cal_snapshot`).
+                    float csx = 1.0f, csy = 1.0f;
+                    int st = fg_cal_snapshot(req.reset, &csx, &csy);
+                    if (st == 3) break;
+                    req.calibrating = st == 1;
+                    // The scale is in pixels of the whole motion texture.
+                    req.mv_sx = csx;
+                    req.mv_sy = csy;
+                    req.in_w = 0;
+                    req.in_h = 0;
+                }
+                if (!isfinite(req.mv_sx) || !isfinite(req.mv_sy)) break;
+                u64 taken = atomic_load(&fg_snaps_taken);
+                FG_SNAP_RUN(req);
+                static _Atomic int fg_auto_said;
+                if (atomic_load(&fg_snaps_taken) != taken && !atomic_exchange(&fg_auto_said, 1)) {
+                    fprintf(stderr, "macbox_metal: fg auto: first snapshot taken %lux%lu depth fmt=%lu motion fmt=%lu -> %lu mv_scale=%.1f,%.1f%s depth_rev=%d%s\n",
+                            (unsigned long)depth_tex.width, (unsigned long)depth_tex.height,
+                            (unsigned long)depth_tex.pixelFormat, (unsigned long)mf,
+                            (unsigned long)(req.snap_mfmt != MTLPixelFormatInvalid ? req.snap_mfmt : mf),
+                            fg_mv_scale_custom ? fg_mv_sx : req.mv_sx, fg_mv_scale_custom ? fg_mv_sy : req.mv_sy,
+                            fg_mv_scale_custom ? " (MACBOX_METALFX_FG_MV_SCALE)" : "", req.depth_rev,
+                            req.calibrating ? " (calibrating the motion units: no interpolation yet)" : "");
+                }
+                break;
+            }
+            case K_FG_PREUI: {
+                // `MACBOX_FG_AUTO=1`, `MACBOX_FG_AUTO_UI=mask`: the presented texture
+                // before (flags & 1) or after the first render pass into it since its
+                // last present; flags & 2: found by shape, pairs with any presented
+                // texture. Never fails the stream.
+                if (len != 4 || !mfx_fg_enabled || !mfx_fg_ok || fg_ui_mode() != 0) break;
+                id<MTLTexture> ptex = o[0] ? OBJ(o[0]) : nil;
+                if (!ptex || ptex.textureType != MTLTextureType2D || ptex.sampleCount > 1
+                    || ptex.width != (NSUInteger)(o[1] & 0xffffffffull) || ptex.height != (NSUInteger)(o[1] >> 32))
+                    break;
+                os_unfair_lock_lock(&fg_cal_lock);
+                int rejected = fg_cal_state == 3;
+                os_unfair_lock_unlock(&fg_cal_lock);
+                if (rejected) break;
+                int pi = (o[2] & 1ull) ? 1 : 0;
+                // MACBOX_FG_AUTO_UI_PRE=before|after: that copy only (auto: both).
+                if (fg_pre_forced() >= 0 && pi != fg_pre_forced()) break;
+                if (!cb_retain) cb_retain = [NSMutableArray new];
+                id<MTLTexture> pdst = mfx_ensure_private_tex(
+                    &fg_preui_tex[pi], &fg_preui_w[pi], &fg_preui_h[pi], &fg_preui_fmt[pi], &fg_preui_usage[pi],
+                    ptex.width, ptex.height, ptex.pixelFormat, MTLTextureUsageShaderRead, cb_retain);
+                if (!pdst) break;
+                BLIT
+                GPROF_TAG(2);
+                [blit copyFromTexture:ptex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                           sourceSize:MTLSizeMake(ptex.width, ptex.height, 1) toTexture:pdst destinationSlice:0
+                     destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                fg_preui_valid[pi] = 1;
+                fg_preui_src[pi] = (o[2] & 2ull) ? 0 : (uintptr_t)(__bridge void *)ptex;
+                static _Atomic int fg_preui_said[2];
+                if (!atomic_exchange(&fg_preui_said[pi], 1))
+                    fprintf(stderr, "macbox_metal: fg auto: first pre-UI copy %s the first pass %lux%lu fmt=%lu (ui=mask eps=%.3f)\n",
+                            fg_pre_names[pi], (unsigned long)ptex.width, (unsigned long)ptex.height,
+                            (unsigned long)ptex.pixelFormat, fg_ui_eps());
+                break;
+            }
             case K_TEMPORAL_UPSCALE: {
                 if (len != 16) { ok = 0; break; }
                 id<MTLTexture> color_tex = o[0] ? OBJ(o[0]) : nil;
@@ -2356,80 +2461,25 @@ static NTSTATUS submit(void *p)
                 // Snapshot active-rect depth (as R32Float) and sanitized motion vectors
                 // in a single compute pass for live MetalFX Frame Interpolation
                 // (`MACBOX_METALFX_FG=1`) before later passes can reuse or clear those
-                // transient textures. Keep snapshot textures at fixed `depth_tex`
-                // dimensions and resample active DRS `sw x sh` inside the shader so DRS
-                // changes never trigger texture reallocation, residency commits, or
-                // MTLFXFrameInterpolator recreation. Keep the largest viewport per frame.
-                if (mfx_fg_enabled && mfx_fg_ok && depth_tex && motion_tex
-                    && depth_tex.width == motion_tex.width && depth_tex.height == motion_tex.height
-                    && (depth_tex.usage & MTLTextureUsageShaderRead) != 0
-                    && (motion_tex.usage & MTLTextureUsageShaderRead) != 0) {
-                    NSUInteger dw = depth_tex.width, dh = depth_tex.height;
-                    NSUInteger sw = (in_w > 0 && (NSUInteger)in_w <= dw) ? (NSUInteger)in_w : dw;
-                    NSUInteger sh = (in_h > 0 && (NSUInteger)in_h <= dh) ? (NSUInteger)in_h : dh;
-                    int depth_is_r32f = (depth_tex.pixelFormat == MTLPixelFormatR32Float);
-                    int depth_ok = depth_is_r32f || mfx_is_depth_format(depth_tex.pixelFormat);
-                    int snap_active = atomic_load_explicit(&fg_snap_valid, memory_order_acquire);
-                    if (depth_ok && sw >= 64 && sh >= 64
-                        && (!snap_active || (u64)dw * (u64)dh >= (u64)fg_snap_w * (u64)fg_snap_h)) {
-                        id<MTLComputePipelineState> spso = mfx_fg_snap_pipeline(depth_is_r32f);
-                        if (spso) {
-                            if (!cb_retain) cb_retain = [NSMutableArray new];
-                            id<MTLTexture> snap_d = mfx_ensure_private_tex(
-                                &fg_depth_r32f, &fg_depth_w, &fg_depth_h, &fg_depth_fmt, &fg_depth_usage,
-                                dw, dh, MTLPixelFormatR32Float,
-                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
-                            id<MTLTexture> snap_m = mfx_ensure_private_tex(
-                                &fg_motion_snap, &fg_mv_w, &fg_mv_h, &fg_mv_fmt, &fg_mv_usage,
-                                dw, dh, motion_tex.pixelFormat,
-                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite, cb_retain);
-                            if (snap_d && snap_m) {
-                                float smv_sx = (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x;
-                                float smv_sy = (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y;
-                                uint32_t qx, rx, qy, ry;
-                                fg_snap_ratio((uint32_t)sw, (uint32_t)dw, &qx, &rx);
-                                fg_snap_ratio((uint32_t)sh, (uint32_t)dh, &qy, &ry);
-                                struct fg_snap_args sa = {
-                                    (uint32_t)dw,
-                                    (uint32_t)dh,
-                                    (uint32_t)sw,
-                                    (uint32_t)sh,
-                                    fg_mv_scale_custom ? fg_mv_sx : smv_sx,
-                                    fg_mv_scale_custom ? fg_mv_sy : smv_sy,
-                                    (uflags & 0x8ull) != 0 ? 1u : 0u,
-                                    0u,
-                                    qx, rx, qy, ry,
-                                };
-                                ERR_AUX_COMPUTE("aux:fg-snap");
-                                COMPUTE
-                                if (compute_dirty) [compute memoryBarrierWithScope:MTLBarrierScopeBuffers | MTLBarrierScopeTextures];
-                                [compute setComputePipelineState:spso];
-                                RESET_COMPUTE_CACHE();
-                                [compute setTexture:depth_tex atIndex:0];
-                                [compute setTexture:motion_tex atIndex:1];
-                                [compute setTexture:snap_d atIndex:2];
-                                [compute setTexture:snap_m atIndex:3];
-                                [compute setBytes:&sa length:sizeof(sa) atIndex:0];
-                                [compute dispatchThreadgroups:MTLSizeMake((dw + 15) / 16, (dh + 15) / 16, 1)
-                                        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-                                GPROF_TAG(3);
-                                // snap_d / snap_m are private bridge textures read only by present()
-                                // behind `fence`; the title never reads them, so don't dirty compute.
-                                fg_snap_w = dw;
-                                fg_snap_h = dh;
-                                fg_snap_mv_sx = smv_sx * ((float)dw / (float)sw);
-                                fg_snap_mv_sy = smv_sy * ((float)dh / (float)sh);
-                                fg_snap_near = cam_near;
-                                fg_snap_far = cam_far;
-                                fg_snap_fov = cam_fov;
-                                fg_snap_dt = cam_dt;
-                                fg_snap_depth_rev = (uflags & 0x8ull) != 0 ? 1 : 0;
-                                fg_snap_reset = reset ? 1 : 0;
-                                atomic_store_explicit(&fg_snap_valid, 1, memory_order_release);
-                                atomic_store_explicit(&fg_snap_ever, 1, memory_order_relaxed);
-                            }
-                        }
-                    }
+                // transient textures (`fg_snap_prepare`).
+                if (mfx_fg_enabled && mfx_fg_ok && depth_tex && motion_tex) {
+                    struct fg_snap_req req = {
+                        .depth = depth_tex,
+                        .motion = motion_tex,
+                        .in_w = in_w,
+                        .in_h = in_h,
+                        .mv_sx = (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x,
+                        .mv_sy = (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y,
+                        .near_p = cam_near,
+                        .far_p = cam_far,
+                        .fov = cam_fov,
+                        .dt = cam_dt,
+                        .depth_rev = (uflags & 0x8ull) != 0,
+                        .reset = reset,
+                        .mv_decode = 0,
+                        .snap_mfmt = MTLPixelFormatInvalid,
+                    };
+                    FG_SNAP_RUN(req);
                 }
                 // MetalFX Spatial fallback (when mode == 1 or temporal unavailable/unsupported).
                 if (!did_mfx && umode != 2 && [MTLFXSpatialScalerDescriptor supportsDevice:device]) {
@@ -3056,6 +3106,7 @@ static NTSTATUS submit(void *p)
 #undef END_RENDER
 #undef START_POST_MFX_CB
 #undef FLUSH_PRE_MFX
+#undef FG_SNAP_RUN
 #undef FLUSH_RESIDENCY
 #undef COMPUTE
 #undef BLIT

@@ -56,6 +56,8 @@ mod census_fast;
 mod census_maps;
 #[cfg(windows)]
 mod composite;
+#[cfg(any(windows, test))]
+pub(crate) mod fg_auto;
 #[cfg(windows)]
 mod compute;
 pub mod console;

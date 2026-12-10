@@ -56,7 +56,7 @@ if [ "$MACBOX_GPU" = metal ]; then
     BRIDGE="$ROOT/target/metal"
     STUB="$BRIDGE/x86_64-windows/macbox_metal.dll"
     UNIX_SO="$BRIDGE/x86_64-unix/macbox_metal.so"
-    if [ ! -f "$STUB" ] || [ ! -f "$UNIX_SO" ] || [ tools/macos/metal-bridge.sh -nt "$UNIX_SO" ] || [ tools/macos/metal-bridge-submit.sh -nt "$UNIX_SO" ]; then
+    if [ ! -f "$STUB" ] || [ ! -f "$UNIX_SO" ] || [ tools/macos/metal-bridge.sh -nt "$UNIX_SO" ] || [ tools/macos/metal-bridge-submit.sh -nt "$UNIX_SO" ] || [ tools/macos/metal-bridge-fg-auto.sh -nt "$UNIX_SO" ]; then
         CC_WIN="${CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER:-$ROOT/tools/macos/gnullvm-cc.sh}"
         sh tools/macos/metal-bridge.sh "$BRIDGE" "$CC_WIN"
     fi

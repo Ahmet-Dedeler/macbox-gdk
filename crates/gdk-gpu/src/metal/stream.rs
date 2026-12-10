@@ -68,6 +68,14 @@ pub(crate) enum Kind {
     TemporalUpscale = 28,
     /// Hardware MSAA ResolveSubresource (color or depth, with non-RT fallback).
     Resolve = 29,
+    /// `MACBOX_FG_AUTO=1` (`crate::fg_auto`): snapshot a render pass's depth
+    /// and motion targets for MetalFX Frame Interpolation, as
+    /// [`Kind::TemporalUpscale`] does for the title's upscaler.
+    FgSnapshot = 30,
+    /// `MACBOX_FG_AUTO=1`, `MACBOX_FG_AUTO_UI=mask` (`crate::fg_auto`): copy
+    /// the presented texture as the pass that just ended left it, before the
+    /// title draws its UI into it, for frame interpolation without the UI.
+    FgPreUi = 32,
     /// MetalFX Frame Interpolation (`MTLFXFrameInterpolator`, macOS 26+):
     /// generates an intermediate frame from `prev_color` and `color` using
     /// depth, motion vectors, and an optional crisp UI overlay.
@@ -627,6 +635,33 @@ impl Stream {
                 pack_f32(camera[2], camera[3]),
             ],
         );
+    }
+
+    /// Snapshots `depth` and `motion` (whole textures of `size`) for frame
+    /// interpolation: motion times `mv_scale` is pixels; `camera` is near,
+    /// far, vertical field of view in degrees and delta time (0: measured);
+    /// `flags` are `crate::fg_auto::SNAP_*`.
+    pub(crate) fn fg_snapshot(&mut self, depth: Handle, motion: Handle, size: [u32; 2], mv_scale: [f32; 2], camera: [f32; 4], flags: u64) {
+        self.push(
+            Kind::FgSnapshot,
+            &[
+                depth,
+                motion,
+                u64::from(size[0]) | (u64::from(size[1]) << 32),
+                pair(mv_scale[0], mv_scale[1]),
+                pair(camera[0], camera[1]),
+                pair(camera[2], camera[3]),
+                flags,
+            ],
+        );
+    }
+
+    /// Copies `texture` (a whole 2D texture of `size`) as a pre-UI image for
+    /// frame interpolation; `flags` are `crate::fg_auto::PREUI_*` (which of
+    /// the bridge's two copies, and whether to pair it with any presented
+    /// texture).
+    pub(crate) fn fg_preui(&mut self, texture: Handle, size: [u32; 2], flags: u64) {
+        self.push(Kind::FgPreUi, &[texture, u64::from(size[0]) | (u64::from(size[1]) << 32), flags]);
     }
 
     /// `ResolveSubresource`: resolves multisampled `src` (`src_level`, `src_slice`)
