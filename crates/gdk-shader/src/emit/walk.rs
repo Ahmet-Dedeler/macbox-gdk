@@ -374,7 +374,7 @@ fn group_skip_exact(
 
         let mut all_skips = kept_skips.clone();
         all_skips.extend(flat_skips);
-        if !idle(p_gs, &st_gs, &all_skips, options.halves_whole_wave) {
+        if !idle(p_gs, &st_gs, input.p, input.st, &all_skips, options.halves_whole_wave) {
             return None;
         }
 
