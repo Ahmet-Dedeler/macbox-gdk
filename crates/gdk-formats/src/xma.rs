@@ -1237,6 +1237,7 @@ impl Decoder {
             // Output in [-1, 1] for 16-bit streams.
             let scale = 2.0 / subframe_len as f32 / 32768.0;
             let sfb = &self.bands.sfb_offsets[self.table_idx];
+            let gains = quant_gains();
             let mut tmp = [0f32; FRAME_SAMPLES];
             for i in 0..self.channels_for_cur_subframe {
                 let ch = &mut self.ch[self.channel_indexes[i]];
@@ -1245,7 +1246,7 @@ impl Decoder {
                     let end = sfb[band + 1].min(subframe_len);
                     let exp =
                         ch.quant_step - (ch.max_scale_factor - sf[band]) * ch.scale_factor_step;
-                    let quant = 10f32.powf(exp as f32 / 20.0);
+                    let quant = quant_gain(exp, gains);
                     for (t, &c) in tmp[sfb[band]..end]
                         .iter_mut()
                         .zip(&ch.coeffs[sfb[band]..end])
@@ -1314,6 +1315,29 @@ impl Decoder {
                 }
             }
         }
+    }
+}
+
+const QUANT_EXP_MIN: i32 = -512;
+const QUANT_EXP_MAX: i32 = 256;
+const QUANT_TABLE_LEN: usize = (QUANT_EXP_MAX - QUANT_EXP_MIN + 1) as usize;
+
+/// Precomputed `10^(exp / 20)` dequantization gains for `QUANT_EXP_MIN..=QUANT_EXP_MAX`.
+fn quant_gains() -> &'static [f32; QUANT_TABLE_LEN] {
+    static GAINS: OnceLock<[f32; QUANT_TABLE_LEN]> = OnceLock::new();
+    GAINS.get_or_init(|| {
+        std::array::from_fn(|i| 10f32.powf((i as i32 + QUANT_EXP_MIN) as f32 / 20.0))
+    })
+}
+
+/// Returns `10^(exp / 20)`, reading from the precomputed table for in-range
+/// exponents and falling back to `powf` outside it.
+#[inline]
+fn quant_gain(exp: i32, gains: &[f32; QUANT_TABLE_LEN]) -> f32 {
+    if (QUANT_EXP_MIN..=QUANT_EXP_MAX).contains(&exp) {
+        gains[(exp - QUANT_EXP_MIN) as usize]
+    } else {
+        10f32.powf(exp as f32 / 20.0)
     }
 }
 
@@ -1511,6 +1535,28 @@ mod tests {
         }
         let mut out = [0f32; 0];
         imdct_half(&[], &mut out, 1.0);
+    }
+
+    /// The dequantization gain table gives the exact same bits as `powf` across
+    /// the cached range, around its boundaries, and at extreme `i32` bounds.
+    #[test]
+    fn quant_gain_table_matches_powf_bit_for_bit() {
+        let gains = quant_gains();
+        for exp in (QUANT_EXP_MIN - 32)..=(QUANT_EXP_MAX + 32) {
+            let expected = 10f32.powf(exp as f32 / 20.0);
+            assert_eq!(
+                quant_gain(exp, gains).to_bits(),
+                expected.to_bits(),
+                "exp {exp}"
+            );
+        }
+        for exp in [i32::MIN, i32::MAX] {
+            assert_eq!(
+                quant_gain(exp, gains).to_bits(),
+                10f32.powf(exp as f32 / 20.0).to_bits(),
+                "exp {exp}"
+            );
+        }
     }
 
     /// The cached tables are the ones the sizes ask for.
