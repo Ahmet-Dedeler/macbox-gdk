@@ -629,7 +629,15 @@ fn wave_tid(x: &Parts) -> Option<Value> {
 /// them (a branch on alike values does not). The analysis runs to a fixed
 /// point from nothing, so a loop-carried value that needs itself to be
 /// alike never is.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
+    lane_uniform_with(x, None)
+}
+
+pub(super) fn lane_uniform_with(
+    x: &Parts,
+    lockstep: Option<&super::super::lockstep::Plan>,
+) -> HashSet<Value> {
     let (p, st) = (x.p, x.st);
     let wave_tid = wave_tid(x);
     let regions = branch_regions(st);
@@ -656,7 +664,9 @@ pub(super) fn lane_uniform(x: &Parts) -> HashSet<Value> {
                     let LaneExit::Branch { when, .. } = st.exits[*d] else {
                         continue;
                     };
-                    if alike_bool(&same, when) {
+                    if lockstep.is_some_and(|l| l.branches.contains_key(d))
+                        || alike_bool(&same, when)
+                    {
                         continue;
                     }
                     for (b, r) in region.iter().enumerate() {

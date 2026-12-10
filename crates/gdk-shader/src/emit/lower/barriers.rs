@@ -25,8 +25,17 @@ use super::*;
 /// `None`: a read in divergent code may see a write made in divergent code
 /// since the last barrier. A write in divergent code after a read there gets
 /// no barrier, as before.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn split_wave_barriers(p: &Program, st: &Structured) -> Option<Set<(usize, usize)>> {
-    split_wave_barriers_in(p, &in_step(p, st), false)
+    split_wave_barriers_with(p, st, None)
+}
+
+pub(crate) fn split_wave_barriers_with(
+    p: &Program,
+    st: &Structured,
+    lockstep: Option<&super::super::lockstep::Plan>,
+) -> Option<Set<(usize, usize)>> {
+    split_wave_barriers_in(p, &in_step_with(p, st, lockstep), false)
 }
 
 /// [`split_wave_barriers`] with the blocks barriers may go in given
@@ -141,7 +150,16 @@ pub(crate) fn split_wave_barriers_in(
 /// Scalars are assumed alike until shown otherwise (a loop counter needs
 /// itself), and the regions and the scalars are narrowed together to a
 /// fixed point. With an indirect branch, the blocks each lane runs once.
+#[allow(dead_code)]
 pub(crate) fn in_step(p: &Program, st: &Structured) -> Vec<bool> {
+    in_step_with(p, st, None)
+}
+
+pub(crate) fn in_step_with(
+    p: &Program,
+    st: &Structured,
+    lockstep: Option<&super::super::lockstep::Plan>,
+) -> Vec<bool> {
     let Some(regions) = halves::branch_regions(st) else {
         return once_per_lane(p);
     };
@@ -165,7 +183,6 @@ pub(crate) fn in_step(p: &Program, st: &Structured) -> Vec<bool> {
             _ => true,
         }
     };
-
     // Dense value table: avoids per-iteration HashSet allocations and O(chain_len)
     // full-program rescans on large shaders (e.g. unrolled software-BVH walks).
     let mut num_vals: usize = 0;
@@ -201,6 +218,9 @@ pub(crate) fn in_step(p: &Program, st: &Structured) -> Vec<bool> {
         let LaneExit::Branch { when, .. } = st.exits[*d] else {
             continue;
         };
+        if lockstep.is_some_and(|l| l.branches.contains_key(d)) {
+            continue;
+        }
         let support = st.bools.support(when);
         let mut uniforms = Vec::with_capacity(support.len());
         let mut all_uniform = true;

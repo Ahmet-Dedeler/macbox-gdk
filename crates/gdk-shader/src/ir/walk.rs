@@ -345,7 +345,12 @@ fn canonical_scalars(p: &Program) -> Vec<Value> {
 /// The skip block `b` ends in, if it is one that can be left out (the
 /// module notes): where the code goes on, the region, and the region's join
 /// (none for an early-out).
-fn skip(
+pub(crate) fn skip(p: &Program, b: usize) -> Option<(usize, Vec<bool>, Option<usize>)> {
+    let mut canon = None;
+    skip_with_canon(p, b, &mut canon)
+}
+
+fn skip_with_canon(
     p: &Program,
     b: usize,
     canon: &mut Option<Vec<Value>>,
@@ -419,13 +424,25 @@ fn skip(
 /// those skips; `None` if there is none, or the control flow that is left
 /// would need blocks copied.
 pub(crate) fn walked(p: &Program, wanted: &[bool]) -> Option<(Program, Vec<Skip>)> {
+    let open: Vec<bool> = (0..p.blocks.len())
+        .map(|b| {
+            skip(p, b)
+                .is_some_and(|(_, inside, _)| inside.iter().zip(wanted).any(|(i, w)| *i && *w))
+        })
+        .collect();
+    walked_blocks(p, &open)
+}
+
+/// `p` with only the skips at blocks where `open[b]` holds left out; `None` if
+/// none is opened or the resulting CFG would require block duplication.
+pub(crate) fn walked_blocks(p: &Program, open: &[bool]) -> Option<(Program, Vec<Skip>)> {
     let n = p.blocks.len();
     let mut blocks = p.blocks.clone();
     let mut left = Vec::new();
     let mut canon = None;
     for (b, block) in blocks.iter_mut().enumerate() {
-        if let Some((next, inside, join)) = skip(p, b, &mut canon)
-            && inside.iter().zip(wanted).any(|(i, w)| *i && *w)
+        if open.get(b).copied().unwrap_or(false)
+            && let Some((next, inside, join)) = skip_with_canon(p, b, &mut canon)
         {
             // (the branch instruction stays until its EXEC has its new name)
             block.exit = Exit::Jump(next);
@@ -483,6 +500,30 @@ pub(crate) fn walked(p: &Program, wanted: &[bool]) -> Option<(Program, Vec<Skip>
         });
     }
     Some((q, skips))
+}
+
+/// Builds a [`Skip`] descriptor for an **unflattened** skip branch at `at`
+/// still present in `p` (for group-uniform lockstep skip lowering).
+pub(crate) fn kept_skip(p: &Program, at: usize) -> Option<Skip> {
+    let (_, inside, join) = skip(p, at)?;
+    let exec = p.blocks[at].insts.last()?.read(Reg::S(EXEC))?;
+    let order = reverse_postorder(&p.blocks);
+    let (live_in, _) = liveness(&p.blocks, &order);
+    let mut leaves = Vec::new();
+    if let Some(j) = join
+        && contains(&live_in[j], Reg::S(EXEC))
+    {
+        for &x in p.blocks[j].preds.iter().filter(|x| inside[**x]) {
+            leaves.push((x, exec_at_end(p, x)?));
+        }
+    }
+    Some(Skip {
+        at,
+        inside,
+        exec,
+        leaves,
+        join,
+    })
 }
 
 /// EXEC's low dword at the end of block `b`, where it is live: the block's

@@ -595,6 +595,7 @@ pub fn warm(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
         cached + translated + refused,
         started.elapsed().as_secs_f64()
     );
+    println!("group skip   {}", gdk_shader::emit::group_skip_stats());
     Ok(())
 }
 

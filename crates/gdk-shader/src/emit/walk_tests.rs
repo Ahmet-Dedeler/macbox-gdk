@@ -1087,6 +1087,89 @@ fn where_one_lane_hands_over_the_program_is_opened_in_part() {
     }
 }
 
+/// With `Options::halves_group_skip`, an opened `s_cbranch_execz` early-out or
+/// `if` skip over a cross-half hand-over is preserved as a threadgroup-uniform
+/// lockstep branch (`lockstep` shared-memory ballot reduction) instead of
+/// flattening the body unconditionally.
+#[test]
+fn group_skip_preserves_opened_execz_branches_in_lockstep() {
+    let mut empty_dxbc = Vec::new();
+    empty_dxbc.extend_from_slice(b"DXBC");
+    empty_dxbc.extend_from_slice(&[0u8; 16]);
+    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
+    let container = crate::Container::parse(&empty_dxbc).expect("empty dxbc");
+
+    // An `if` whose body holds a buffer store (non-trivial) is worth a lockstep
+    // group-skip branch, whereas `in_an_if()` (only 3 pure-VALU instructions)
+    // stays flattened to avoid paying 2 TG barriers for 3 instructions.
+    let mut in_if_with_store = start();
+    in_if_with_store.extend([SAVE, INSIDE, execz(5), ABOVE_40, COUNT, V1_IS_S12]);
+    in_if_with_store.extend(store(1, 0));
+    in_if_with_store.extend([RESTORE, S_ENDPGM]);
+
+    let base_opts = super::Options {
+        host_wave32: true,
+        narrow_waves: true,
+        halves_exchange: true,
+        halves_walk: true,
+        halves_whole_wave: true,
+        halves_fast_first: true,
+        ..Default::default()
+    };
+    for (label, words, expect_kept) in [
+        ("early_out", behind_an_early_out(), true),
+        ("in_if_with_store", in_if_with_store, true),
+        ("tiny_in_if", in_an_if(), false),
+    ] {
+        let n = native(&words, 128, 0);
+        let p = ir::build(&n.code, n.wave64, n.vgprs).expect("ir");
+        let st = structure::structure(&p).expect("st");
+        let res = resource::track(&p, &n.layout, n.stage, Some(&st)).expect("res");
+        let io = io::raise(&p, &n).expect("io");
+        let flat = super::emit_with(&container, &n, &p, &st, &io, &res, base_opts)
+            .unwrap_or_else(|e| panic!("{label} flat failed: {e}"));
+        let before = super::group_skip_stats();
+        let gs = super::emit_with(
+            &container,
+            &n,
+            &p,
+            &st,
+            &io,
+            &res,
+            super::Options {
+                halves_group_skip: true,
+                ..base_opts
+            },
+        )
+        .unwrap_or_else(|e| panic!("{label} group_skip failed: {e}"));
+        let after = super::group_skip_stats();
+        if expect_kept {
+            assert_ne!(
+                gs.dxil, flat.dxil,
+                "{label}: group_skip should emit lockstep branch instead of identical flattened DXIL"
+            );
+            assert_ne!(
+                before, after,
+                "{label}: group_skip should record kept lockstep branch ({before} -> {after})"
+            );
+        } else {
+            assert_eq!(
+                gs.dxil, flat.dxil,
+                "{label}: tiny pure-VALU body should stay flattened instead of paying 2 barriers"
+            );
+        }
+        #[cfg(windows)]
+        if let Ok(mut v) =
+            super::validator::Validator::load(super::validator::Validator::default_path().as_deref())
+        {
+            v.validate(&mut gs.dxil.clone())
+                .unwrap_or_else(|e| panic!("{label} group_skip DXIL validation failed: {e}"));
+        }
+    }
+}
+
 #[cfg(windows)]
 mod gpu {
     use super::super::host::{Dispatch, Host, Root, Stride, View};

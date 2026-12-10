@@ -354,6 +354,7 @@ mod valu_tests;
 #[cfg(all(test, windows))]
 mod waterfall_tests;
 mod walk;
+pub use walk::group_skip_stats;
 #[cfg(test)]
 mod walk_tests;
 #[cfg(test)]
@@ -949,6 +950,12 @@ pub struct Options {
     /// before it came (`MACBOX_HALVES_WHOLE_WAVE_LDS` lists the programs
     /// that keep it; mac, `internal notes`). The shader cache keys on it.
     pub halves_whole_wave_no_lds: bool,
+    /// With [`Options::halves_whole_wave`]: preserve non-trivial opened
+    /// `s_cbranch_execz` skips as threadgroup-uniform lockstep branches
+    /// (`GroupCond::AnyTrueUnmasked(EXEC)`) instead of flattening them, so
+    /// thread groups with `EXEC == 0` in all lanes skip the body in hardware.
+    /// The shader cache keys on it. Mac.
+    pub halves_group_skip: bool,
     /// A vector buffer load (`buffer_load_dword*`) through a descriptor the
     /// program builds around its own constant table (`s_getpc_b64`) reads
     /// the table's dwords, 0 past its byte count (`lower::code_table`; from

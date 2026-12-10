@@ -298,6 +298,27 @@ pub(crate) fn whole_wave() -> bool {
     })
 }
 
+/// Whether `MACBOX_HALVES_WHOLE_WAVE=1` preserves non-trivial opened
+/// `s_cbranch_execz` skips as threadgroup-uniform lockstep branches instead of
+/// flattening them (`gdk_shader::emit::Options::halves_group_skip`).
+/// On by default on native Metal (`MACBOX_GPU=metal`; override with
+/// `MACBOX_HALVES_GROUP_SKIP=0`).
+pub(crate) fn group_skip() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = setting(
+            std::env::var("MACBOX_HALVES_GROUP_SKIP").ok().as_deref(),
+            !cfg!(test) && metal_default(),
+        );
+        if on {
+            tracing::info!(
+                "MACBOX_HALVES_GROUP_SKIP=1: opened execz skips run as threadgroup-uniform lockstep branches so empty groups skip the body"
+            );
+        }
+        on
+    })
+}
+
 /// Whether multi-wave64 compute shaders (`threads > 64`, multiple of 64) run
 /// each 64-lane console wave in a single 32-thread host SIMD group (each host
 /// thread executing console lanes `n` and `n + 32`,

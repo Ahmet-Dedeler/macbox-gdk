@@ -65,6 +65,7 @@
 //! ([`Together::looped`], [`Lower::exchanged_halves`]).
 
 use super::*;
+use crate::{io, resource};
 
 /// Program-wide tables hoisted out of [`values`] / [`values_with`].
 struct ValuesCtx {
@@ -75,13 +76,11 @@ struct ValuesCtx {
 }
 
 impl ValuesCtx {
-    fn new(x: &Parts) -> Self {
-        let p = x.p;
+    fn new_parts(p: &Program, io: &io::Io, res: &resource::Resources) -> Self {
         let mut base_same = Vec::new();
-        let set = x.io.initialized_sgprs.unwrap_or(0).min(crate::ir::VCC);
+        let set = io.initialized_sgprs.unwrap_or(0).min(crate::ir::VCC);
         for &(reg, v) in &p.inputs {
-            let info = x
-                .io
+            let info = io
                 .inputs
                 .iter()
                 .any(|i| i.0 == v && !matches!(i.1, Input::GroupId(_)));
@@ -95,8 +94,7 @@ impl ValuesCtx {
             .iter()
             .flat_map(|b| &b.insts)
             .any(|i| matches!(i.fields, Fields::Flat { .. }) && stores(i));
-        let written: Vec<&Source> = x
-            .res
+        let written: Vec<&Source> = res
             .descriptors
             .iter()
             .filter(|d| d.role == Role::Resource && stores(&p.blocks[d.site.0].insts[d.site.1]))
@@ -104,7 +102,7 @@ impl ValuesCtx {
             .collect();
         // Sites whose descriptors are all unwritten (empty sites are also unwritten in `all`).
         let mut written_sites: Set<Site> = Set::default();
-        for d in &x.res.descriptors {
+        for d in &res.descriptors {
             if d.role == Role::Resource && written.contains(&&d.source) {
                 written_sites.insert(d.site);
             }
@@ -121,8 +119,7 @@ impl ValuesCtx {
 
 /// Scalar values that are the same in every thread of a group (the module
 /// notes), given the blocks taken to be run together.
-fn values(x: &Parts, ctx: &ValuesCtx, together: &[bool]) -> Set<Value> {
-    let p = x.p;
+fn values_parts(p: &Program, ctx: &ValuesCtx, together: &[bool]) -> Set<Value> {
     // Joins where the group arrives as one, all taken to hold first.
     let whole = |b: usize| together[b] && p.blocks[b].preds.iter().all(|&q| together[q]);
     let scalar = |r: Reg| matches!(r, Reg::Scc) || matches!(r, Reg::S(c) if c < crate::ir::VCC);
@@ -131,7 +128,7 @@ fn values(x: &Parts, ctx: &ValuesCtx, together: &[bool]) -> Set<Value> {
         .flat_map(|b| p.blocks[b].phis.iter().filter(|f| scalar(f.reg)))
         .collect();
     loop {
-        let same = values_with(x, ctx, &joins);
+        let same = values_with_parts(p, ctx, &joins);
         let held = joins.len();
         joins.retain(|f| f.args.iter().all(|a| same.contains(a)));
         if joins.len() == held {
@@ -140,9 +137,8 @@ fn values(x: &Parts, ctx: &ValuesCtx, together: &[bool]) -> Set<Value> {
     }
 }
 
-/// [`values`] with `joins` taken as group values.
-fn values_with(x: &Parts, ctx: &ValuesCtx, joins: &[&Phi]) -> Set<Value> {
-    let p = x.p;
+/// [`values_parts`] with `joins` taken as group values.
+fn values_with_parts(p: &Program, ctx: &ValuesCtx, joins: &[&Phi]) -> Set<Value> {
     let mut same: Set<Value> = joins
         .iter()
         .map(|f| f.value)
@@ -182,20 +178,26 @@ fn values_with(x: &Parts, ctx: &ValuesCtx, joins: &[&Phi]) -> Set<Value> {
 /// Whether the branch block `b` ends in is taken the same way by every
 /// thread of a group: on SCC, a group value, and a uniform branch in the
 /// per-lane form too.
-fn decided(x: &Parts, same: &Set<Value>, b: usize) -> bool {
-    let uniform = match x.st.exits[b] {
+fn decided_parts(
+    p: &Program,
+    st: &Structured,
+    whole_wave: bool,
+    same: &Set<Value>,
+    b: usize,
+) -> bool {
+    let uniform = match st.exits[b] {
         LaneExit::Branch { when, .. } => {
-            let atoms = x.st.bools.support(when);
+            let atoms = st.bools.support(when);
             atoms.iter().all(|a| matches!(a, Atom::Uniform(_)))
         }
         _ => false,
     };
     let scc = uniform
-        && x.p.blocks[b].insts.last().is_some_and(|i| {
+        && p.blocks[b].insts.last().is_some_and(|i| {
             matches!(i.name(), "s_cbranch_scc0" | "s_cbranch_scc1")
                 && i.read(Reg::Scc).is_some_and(|v| same.contains(&v))
         });
-    scc || x.mac.whole_wave && decided_per_lane(x, same, b)
+    scc || whole_wave && decided_per_lane_parts(st, same, b)
 }
 
 /// Mac ([`Mac::whole_wave`]): whether the branch block `b` ends in sends
@@ -205,11 +207,11 @@ fn decided(x: &Parts, same: &Set<Value>, b: usize) -> bool {
 /// constant as `s_cselect_b64 s, exec, 0`, `s_and_b64 vcc, exec, s` and
 /// `s_cbranch_vccnz`; with EXEC every lane there, the structure pass reads
 /// that as the SCC of the compare.
-fn decided_per_lane(x: &Parts, same: &Set<Value>, b: usize) -> bool {
-    let LaneExit::Branch { when, .. } = x.st.exits[b] else {
+fn decided_per_lane_parts(st: &Structured, same: &Set<Value>, b: usize) -> bool {
+    let LaneExit::Branch { when, .. } = st.exits[b] else {
         return false;
     };
-    let atoms = x.st.bools.support(when);
+    let atoms = st.bools.support(when);
     !atoms.is_empty()
         && atoms
             .iter()
@@ -227,8 +229,32 @@ pub(super) struct Together {
 }
 
 /// The blocks a thread group runs together (the module notes).
+#[allow(dead_code)]
 pub(super) fn blocks(x: &Parts) -> Together {
-    let p = x.p;
+    blocks_with_lockstep_parts(x.p, x.st, x.io, x.res, x.mac.whole_wave, &[])
+}
+
+pub(super) fn blocks_with_lockstep(
+    x: &Parts,
+    lockstep: Option<&super::super::lockstep::Plan>,
+) -> Together {
+    let flags: Vec<bool> = match lockstep {
+        Some(l) if !l.branches.is_empty() => (0..x.p.blocks.len())
+            .map(|b| l.branches.contains_key(&b))
+            .collect(),
+        _ => Vec::new(),
+    };
+    blocks_with_lockstep_parts(x.p, x.st, x.io, x.res, x.mac.whole_wave, &flags)
+}
+
+pub(crate) fn blocks_with_lockstep_parts(
+    p: &Program,
+    st: &Structured,
+    io: &io::Io,
+    res: &resource::Resources,
+    whole_wave: bool,
+    lockstep_branches: &[bool],
+) -> Together {
     let n = p.blocks.len();
     if p.blocks.iter().any(|b| b.exit == Exit::Indirect) {
         return Together {
@@ -357,13 +383,15 @@ pub(super) fn blocks(x: &Parts) -> Together {
         })
         .collect();
     // From every block, down to what holds (the module notes).
-    let ctx = ValuesCtx::new(x);
+    let ctx = ValuesCtx::new_parts(p, io, res);
     let mut together = vec![true; n];
     loop {
-        let same = values(x, &ctx, &together);
+        let same = values_parts(p, &ctx, &together);
         let mut next = vec![true; n];
         for (k, &d) in branches.iter().enumerate() {
-            if decided(x, &same, d) {
+            if lockstep_branches.get(d).copied().unwrap_or(false)
+                || decided_parts(p, st, whole_wave, &same, d)
+            {
                 continue;
             }
             for &b in &round[k] {

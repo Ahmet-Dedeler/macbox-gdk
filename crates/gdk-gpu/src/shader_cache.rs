@@ -708,6 +708,14 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
+    let key = if options.halves_group_skip {
+        let mut h = blake3::Hasher::new();
+        h.update(&key);
+        h.update(b"halves group skip");
+        *h.finalize().as_bytes()
+    } else {
+        key
+    };
     if key == *build {
         return build;
     }
@@ -781,6 +789,7 @@ pub(crate) fn runtime_options() -> gdk_shader::emit::Options {
         halves_whole_wave: crate::mac_switches::whole_wave(),
         // Per program (`host_shader_with`, `MACBOX_HALVES_WHOLE_WAVE_LDS`).
         halves_whole_wave_no_lds: false,
+        halves_group_skip: crate::mac_switches::group_skip(),
         code_table_loads: crate::mac_switches::code_table_loads(),
         cross_page_reads: crate::mac_switches::cross_page_reads(),
         frame_seconds_at: None,
@@ -1457,6 +1466,17 @@ mod tests {
         assert_eq!(
             translation_build(off),
             translation_build(gdk_shader::emit::Options { coalesce_read_misses: false, ..off })
+        );
+    }
+
+    #[test]
+    fn the_cache_keys_on_halves_group_skip() {
+        let off = gdk_shader::emit::Options::default();
+        let on = gdk_shader::emit::Options { halves_group_skip: true, ..off };
+        assert_ne!(translation_build(off), translation_build(on));
+        assert_eq!(
+            translation_build(off),
+            translation_build(gdk_shader::emit::Options { halves_group_skip: false, ..off })
         );
     }
 

@@ -59,7 +59,9 @@ pub(crate) use mac::take_uav_size_queries;
 pub(crate) use quad_swap::{QuadForm, quad_form, swizzle_pattern};
 pub(crate) use code_table::take_code_table_loads;
 pub(crate) use uav_order::take_halves_order;
-use barriers::{in_step, split_wave_barriers, split_wave_barriers_in};
+#[cfg(test)]
+use barriers::split_wave_barriers;
+use barriers::{in_step_with, split_wave_barriers_in, split_wave_barriers_with};
 use mesh::prune_signature;
 
 type Why = &'static str;
@@ -302,6 +304,18 @@ fn note_local_read(read: LocalRead) {
             v.push(read);
         }
     });
+}
+
+pub(crate) fn together_blocks(
+    p: &Program,
+    st: &Structured,
+    io: &crate::io::Io,
+    res: &Resources,
+    whole_wave: bool,
+    lockstep_branches: &[bool],
+) -> (Vec<bool>, Vec<bool>) {
+    let t = together::blocks_with_lockstep_parts(p, st, io, res, whole_wave, lockstep_branches);
+    (t.blocks, t.looped)
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
@@ -1074,7 +1088,9 @@ impl<'a> Lower<'a> {
                                         computed_alike
                                             .get_or_insert_with(|| {
                                                 kept.alike
-                                                    .get_or_init(|| halves::lane_uniform(x))
+                                                    .get_or_init(|| {
+                                                        halves::lane_uniform_with(x, lockstep)
+                                                    })
                                                     .clone()
                                             })
                                             .contains(&val)
@@ -1089,7 +1105,7 @@ impl<'a> Lower<'a> {
                 // shortcut: a read in divergent code of what divergent code
                 // wrote gets no barrier (none could be placed there); the
                 // program then runs as before.
-                if let Some(b) = split_wave_barriers(p, x.st) {
+                if let Some(b) = split_wave_barriers_with(p, x.st, lockstep) {
                     split_barriers = b;
                     synced = true;
                 }
@@ -1104,7 +1120,7 @@ impl<'a> Lower<'a> {
                 }
             }
             // Mac: across loop rounds, past lanes that leave (`lds_rounds`).
-            if !synced && let Some(b) = lds_rounds::wanted(x, group, s.lds_dwords) {
+            if !synced && let Some(b) = lds_rounds::wanted_with(x, group, s.lds_dwords, lockstep) {
                 (split_barriers, synced, unordered) = (b, true, None);
             }
             if let Some(plan) = lockstep {
@@ -1137,7 +1153,14 @@ impl<'a> Lower<'a> {
                     .then(|| {
                         kept.uav_order
                             .get_or_init(|| {
-                                uav_order::analyze(p, x.st, x.native, x.res, &split_barriers)
+                                uav_order::analyze_with(
+                                    p,
+                                    x.st,
+                                    x.native,
+                                    x.res,
+                                    &split_barriers,
+                                    lockstep,
+                                )
                             })
                             .clone()
                     })
@@ -1282,7 +1305,9 @@ impl<'a> Lower<'a> {
             relabelled: None,
             exchange: Default::default(),
             step: if halves {
-                kept.step.get_or_init(|| in_step(p, x.st)).clone()
+                kept.step
+                    .get_or_init(|| in_step_with(p, x.st, lockstep))
+                    .clone()
             } else {
                 Vec::new()
             },
@@ -1290,7 +1315,9 @@ impl<'a> Lower<'a> {
             level: 0,
             alike: if halves {
                 computed_alike.unwrap_or_else(|| {
-                    kept.alike.get_or_init(|| halves::lane_uniform(x)).clone()
+                    kept.alike
+                        .get_or_init(|| halves::lane_uniform_with(x, lockstep))
+                        .clone()
                 })
             } else {
                 HashSet::new()

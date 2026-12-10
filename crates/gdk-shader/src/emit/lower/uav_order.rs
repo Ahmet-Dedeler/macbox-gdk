@@ -285,12 +285,24 @@ impl Since {
 /// waves (the module notes), given barriers already placed (`syncs`, for
 /// LDS: (block, instruction), the block's length for its end). `None`: the
 /// program does not have the pattern.
+#[allow(dead_code)]
 pub(crate) fn analyze(
     p: &Program,
     st: &Structured,
     native: &NativeProgram,
     res: &Resources,
     syncs: &Set<(usize, usize)>,
+) -> Option<Order> {
+    analyze_with(p, st, native, res, syncs, None)
+}
+
+pub(crate) fn analyze_with(
+    p: &Program,
+    st: &Structured,
+    native: &NativeProgram,
+    res: &Resources,
+    syncs: &Set<(usize, usize)>,
+    lockstep: Option<&super::super::lockstep::Plan>,
 ) -> Option<Order> {
     let ops = accesses(p, native, res, syncs);
     let any = |want: &dyn Fn(Op) -> bool| ops.iter().flatten().any(|&(_, op)| want(op));
@@ -317,7 +329,7 @@ pub(crate) fn analyze(
         };
         return order.needed().then_some(order);
     }
-    let step = in_step(p, st);
+    let step = in_step_with(p, st, lockstep);
     let succ = |b: usize| p.blocks[b].exit.successors();
     // For blocks outside the step: whether a load (`.0`), or an atomic
     // (`.1`), is reached from the block's start through such blocks with no

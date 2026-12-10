@@ -486,11 +486,16 @@ impl Lower<'_> {
         {
             return true;
         }
+        let lockstep = self.lockstep;
         let together = self.halves
             && x.mac.exchange
             && x.mac.walk
             && (self.exchange.together)
-                .get_or_insert_with(|| kept.together.get_or_init(|| together::blocks(x)).clone())
+                .get_or_insert_with(|| {
+                    kept.together
+                        .get_or_init(|| together::blocks_with_lockstep(x, lockstep))
+                        .clone()
+                })
                 .blocks[b];
         together || self.exchange_met(b)
     }
@@ -508,12 +513,16 @@ impl Lower<'_> {
         if !(self.halves && x.mac.exchange && x.mac.walk && x.mac.whole_wave) {
             return false;
         }
+        let lockstep = self.lockstep;
         // (`together` keeps the cycles for `exchange_again`.)
-        (self.exchange.together)
-            .get_or_insert_with(|| kept.together.get_or_init(|| together::blocks(x)).clone());
+        (self.exchange.together).get_or_insert_with(|| {
+            kept.together
+                .get_or_init(|| together::blocks_with_lockstep(x, lockstep))
+                .clone()
+        });
         let met = (self.exchange.met).get_or_insert_with(|| {
             kept.met
-                .get_or_init(|| lds_rounds::met_with(x, false))
+                .get_or_init(|| lds_rounds::met_with_lockstep(x, false, lockstep))
                 .clone()
         });
         met.as_ref().is_some_and(|m| m[b])
