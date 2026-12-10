@@ -42,9 +42,17 @@ pub(crate) struct Raster {
     pub(crate) clip: u64,
 }
 
+/// Whether compute barrier planner optimizations (structured-buffer stride tracking,
+/// table-UAV concrete handles, non-compute producer transition filtering, and dead
+/// trailing compute barrier elision) are enabled (`MACBOX_METAL_BARRIER_OPT`, default on).
+pub(crate) fn barrier_opt_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MACBOX_METAL_BARRIER_OPT").is_none_or(|v| v != "0"))
+}
+
 /// Static compute-shader hazard summary computed once at pipeline creation.
 /// Bit 0 (`1`) = buffers, bit 1 (`2`) = textures.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct ComputeAccess {
     pub(crate) uav_write_mask: u8,
     pub(crate) read_mask: u8,
@@ -67,6 +75,10 @@ impl ComputeAccess {
     };
 
     fn from_translated(t: &super::Translated) -> Self {
+        Self::from_translated_with(t, barrier_opt_enabled())
+    }
+
+    fn from_translated_with(t: &super::Translated, barrier_opt: bool) -> Self {
         use gdk_shader::{ResourceType, RootType};
         let has_host_access = t.host.heap
             || t.host.heap_writes
@@ -127,7 +139,15 @@ impl ComputeAccess {
             }
             let is_buf = matches!(u.root, RootType::Descriptor) || u.dwords == 4 || matches!(u.kind, ResourceType::Cbv);
             let is_tex = u.dwords == 8;
-            let dynamic = u.stride != 0;
+            // `UsedResource.stride` is the structured/typed buffer element byte stride
+            // (0/1 for raw buffers and textures), NOT dynamic descriptor-table indexing;
+            // dynamic bindless access is signalled via `RootType::ResourceHeap` / `host.heap`.
+            // Root descriptors (`RootType::Descriptor`) are always single buffer VAs.
+            let dynamic = if matches!(u.root, RootType::Descriptor) || barrier_opt {
+                false
+            } else {
+                u.stride != 0
+            };
             if is_buf || !is_tex {
                 out.read_mask |= 1;
                 if dynamic {
@@ -904,5 +924,87 @@ mod tests {
         assert_eq!(parse_msl_threads_hint("// threads: 16x4x1\n", [64, 1, 1]), [16, 4, 1]);
         assert_eq!(parse_msl_threads_hint("kernel void main() {}", [64, 1, 1]), [64, 1, 1]);
         assert_eq!(parse_msl_threads_hint("// threads: 0, 8, 1\n", [64, 1, 1]), [64, 1, 1]);
+    }
+
+    #[test]
+    fn compute_access_treats_structured_buffer_stride_as_bounded() {
+        use gdk_shader::{HwStage, ResourceType, RootType, UsedResource};
+        let empty_host = || gdk_shader::emit::HostShader {
+            stage: HwStage::Cs,
+            dxil: Vec::new(),
+            user_data: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_srv_bytes: Vec::new(),
+            memory: false,
+            memory_writes: false,
+            writes_title_memory: false,
+            view_addresses: false,
+            heap: false,
+            heap_writes: false,
+            heap_domains: 0,
+            view_marks: false,
+            host_reads: std::sync::Arc::new(Vec::new()),
+            msl: None,
+        };
+        let t = super::super::Translated {
+            host: empty_host(),
+            used: vec![
+                UsedResource {
+                    kind: ResourceType::Srv,
+                    root: RootType::Descriptor,
+                    table_offset_dwords: 0,
+                    lower_bound: 0,
+                    stride: 16,
+                    dwords: 4,
+                    user_data: 0,
+                    slot: 0,
+                },
+                UsedResource {
+                    kind: ResourceType::Uav,
+                    root: RootType::Table,
+                    table_offset_dwords: 8,
+                    lower_bound: 0,
+                    stride: 32,
+                    dwords: 4,
+                    user_data: 2,
+                    slot: 1,
+                },
+            ],
+        };
+        let opt = ComputeAccess::from_translated_with(&t, true);
+        assert_eq!(opt.read_mask, 1);
+        assert_eq!(opt.uav_write_mask, 1);
+        assert!(!opt.unbounded_buf_read, "structured table/root buffers should stay bounded");
+        assert!(!opt.unbounded_buf_write, "structured table UAVs should stay bounded");
+        assert!(!opt.unbounded_tex_read && !opt.unbounded_tex_write);
+
+        // Legacy mode (barrier_opt=false) still marks table entries with stride!=0 unbounded,
+        // while single-VA root descriptors stay bounded.
+        let legacy = ComputeAccess::from_translated_with(&t, false);
+        assert!(legacy.unbounded_buf_write);
+
+        // Bindless ResourceHeap access remains strictly unbounded in its domain.
+        let mut heap_t = super::super::Translated {
+            host: empty_host(),
+            used: vec![UsedResource {
+                kind: ResourceType::Srv,
+                root: RootType::ResourceHeap,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 4,
+                user_data: 0,
+                slot: 0,
+            }],
+        };
+        heap_t.host.heap = true;
+        heap_t.host.heap_domains = 1; // buf read
+        let h_acc = ComputeAccess::from_translated_with(&heap_t, true);
+        assert!(h_acc.unbounded_buf_read);
+        assert!(!h_acc.unbounded_tex_read);
     }
 }

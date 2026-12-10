@@ -392,14 +392,47 @@ fn wave_plan_enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("MACBOX_METAL_WAVE_PLAN").is_none_or(|v| v != "0"))
 }
 
+fn merge_passes_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("MACBOX_METAL_MERGE_PASSES").is_none_or(|v| v != "0"))
+}
+
+/// Whether an already-open render pass (`open`) can stay open for `next` when
+/// only the DSV read-only flags (`words[3]`) changed on the exact same targets
+/// (e.g. writable DSV -> read-only DSV: `Store` strictly dominates `DontCare`).
+#[inline]
+fn can_keep_open_pass_for_dsv_flags(open: &PassKey, next: &PassKey, has_stencil: bool) -> bool {
+    if open.colors != next.colors || open.no_target_size != next.no_target_size {
+        return false;
+    }
+    let (Some((or, ow)), Some((nr, nw))) = (open.depth, next.depth) else {
+        return false;
+    };
+    if or != nr || ow[..3] != nw[..3] || ow[4..] != nw[4..] {
+        return false;
+    }
+    let open_ro = ow[0] != 0 && (ow[3] & 1 != 0) && (!has_stencil || (ow[3] & 2 != 0));
+    let next_ro = nw[0] != 0 && (nw[3] & 1 != 0) && (!has_stencil || (nw[3] & 2 != 0));
+    !open_ro || next_ro
+}
+
 const WAVE_BUF_CAP: usize = 128;
 const WAVE_TEX_CAP: usize = 128;
+
+/// Concrete Metal resource handle for a resource-scoped barrier. For buffer
+/// resources, `buf` carries `(title_va, gpu_va, len)` so overlap checks run in
+/// Metal GPU address space while `fix_handle` rewrites use title VA.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct BarrierRes {
+    handle: Handle,
+    buf: Option<(u64, u64, u64)>,
+}
 
 #[derive(Default)]
 struct DispatchAccess {
     buf_reads: Vec<(u64, u64)>,
-    buf_writes: Vec<(u64, u64)>,
-    buf_write_handles: Vec<(Handle, Option<(u64, u64)>)>,
+    buf_writes: Vec<(u64, u64, Handle)>,
+    buf_write_handles: Vec<BarrierRes>,
     buf_write_handles_overflow: bool,
     tex_reads: Vec<u64>,
     tex_writes: Vec<u64>,
@@ -442,14 +475,31 @@ impl DispatchAccess {
     fn reads_or_writes_tex(&self) -> bool {
         self.unk_tex_r || self.unk_tex_w || !self.tex_reads.is_empty() || !self.tex_writes.is_empty()
     }
+
+    #[inline]
+    fn push_buf_write_handle(&mut self, item: BarrierRes) {
+        if item.handle == 0 || self.buf_write_handles_overflow {
+            self.buf_write_handles_overflow = true;
+            self.buf_write_handles.clear();
+            return;
+        }
+        if !self.buf_write_handles.contains(&item) {
+            if self.buf_write_handles.len() >= 8 {
+                self.buf_write_handles_overflow = true;
+                self.buf_write_handles.clear();
+            } else {
+                self.buf_write_handles.push(item);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
 struct ComputeWave {
     active: bool,
     buf_reads: Vec<(u64, u64)>,
-    buf_writes: Vec<(u64, u64)>,
-    buf_write_handles: Vec<(Handle, Option<(u64, u64)>)>,
+    buf_writes: Vec<(u64, u64, Handle)>,
+    buf_write_handles: Vec<BarrierRes>,
     buf_write_handles_overflow: bool,
     tex_reads: Vec<u64>,
     tex_writes: Vec<u64>,
@@ -460,14 +510,14 @@ struct ComputeWave {
     /// Deferred explicit compute barrier scope (`1=buf, 2=tex, 3=both`).
     pending_barrier_scope: u8,
     pending_barrier_flags: u64,
-    /// Concrete Metal handles for deferred resource-scoped barriers (`(handle, Option<(va, len)>)`).
-    pending_barrier_res: Vec<(Handle, Option<(u64, u64)>)>,
-    /// Metal GPU address ranges `(start, end)` corresponding to buffer resources
-    /// in `pending_barrier_res`, used for GPU-to-GPU overlap checks in `prepare_compute_dispatch`.
-    pending_barrier_gpu: Vec<(u64, u64)>,
-    pending_barrier_gpu_incomplete: bool,
-    /// True once any global or >8-resource barrier merged into `pending_barrier_scope`.
-    pending_barrier_global: bool,
+    /// Concrete Metal handles for deferred buffer-domain barriers (`scope & 1`).
+    pending_buf_res: Vec<BarrierRes>,
+    /// True once any global or >8-resource buffer barrier merged into domain 1.
+    pending_buf_global: bool,
+    /// Concrete Metal handles for deferred texture-domain barriers (`scope & 2`).
+    pending_tex_res: Vec<BarrierRes>,
+    /// True once any global or >8-resource texture barrier merged into domain 2.
+    pending_tex_global: bool,
     /// Explicit barrier domains already crossed inside this wave (carried
     /// forward so a later conflicting dispatch still emits the barrier).
     deferred_barrier_seen: u8,
@@ -476,9 +526,21 @@ struct ComputeWave {
 }
 
 #[inline]
-fn ranges_overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
-    for &(as0, ae0) in a {
+fn ranges_overlap_w_r(a: &[(u64, u64, Handle)], b: &[(u64, u64)]) -> bool {
+    for &(as0, ae0, _) in a {
         for &(bs0, be0) in b {
+            if as0 < be0 && bs0 < ae0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[inline]
+fn ranges_overlap_w_w(a: &[(u64, u64, Handle)], b: &[(u64, u64, Handle)]) -> bool {
+    for &(as0, ae0, _) in a {
+        for &(bs0, be0, _) in b {
             if as0 < be0 && bs0 < ae0 {
                 return true;
             }
@@ -512,44 +574,75 @@ impl ComputeWave {
         self.unk_tex_w = false;
         self.pending_barrier_scope = 0;
         self.pending_barrier_flags = 0;
-        self.pending_barrier_res.clear();
-        self.pending_barrier_gpu.clear();
-        self.pending_barrier_gpu_incomplete = false;
-        self.pending_barrier_global = false;
+        self.pending_buf_res.clear();
+        self.pending_buf_global = false;
+        self.pending_tex_res.clear();
+        self.pending_tex_global = false;
         self.deferred_barrier_seen = 0;
     }
 
-    fn merge_barrier_res(&mut self, res: &[(Handle, Option<(u64, u64)>)], gpu_ranges: &[(u64, u64)]) {
-        if self.pending_barrier_global {
+    fn merge_domain_res(dst: &mut Vec<BarrierRes>, global: &mut bool, res: &[BarrierRes]) {
+        if *global {
             return;
         }
         if res.is_empty() || res.len() > 8 {
-            self.pending_barrier_global = true;
-            self.pending_barrier_res.clear();
-            self.pending_barrier_gpu.clear();
-            self.pending_barrier_gpu_incomplete = true;
+            *global = true;
+            dst.clear();
             return;
         }
         for &item in res {
-            if !self.pending_barrier_res.iter().any(|&(h, _)| h == item.0) {
-                if self.pending_barrier_res.len() >= 8 {
-                    self.pending_barrier_global = true;
-                    self.pending_barrier_res.clear();
-                    self.pending_barrier_gpu.clear();
-                    self.pending_barrier_gpu_incomplete = true;
+            if !dst.contains(&item) {
+                if dst.len() >= 8 {
+                    *global = true;
+                    dst.clear();
                     return;
                 }
-                self.pending_barrier_res.push(item);
+                dst.push(item);
             }
         }
-        for &range in gpu_ranges {
-            if !self.pending_barrier_gpu.contains(&range) {
-                if self.pending_barrier_gpu.len() >= 16 {
-                    self.pending_barrier_gpu_incomplete = true;
-                } else {
-                    self.pending_barrier_gpu.push(range);
+    }
+
+    fn merge_barrier_res(&mut self, scope: u8, res: &[BarrierRes]) {
+        if res.is_empty() {
+            if scope & 1 != 0 {
+                self.pending_buf_global = true;
+                self.pending_buf_res.clear();
+            }
+            if scope & 2 != 0 {
+                self.pending_tex_global = true;
+                self.pending_tex_res.clear();
+            }
+            return;
+        }
+        if scope & 1 != 0 {
+            let mut buf_items: [BarrierRes; 8] = [BarrierRes { handle: 0, buf: None }; 8];
+            let mut n_buf = 0usize;
+            for &item in res {
+                if item.buf.is_some() {
+                    if n_buf >= 8 {
+                        n_buf = 0;
+                        break;
+                    }
+                    buf_items[n_buf] = item;
+                    n_buf += 1;
                 }
             }
+            Self::merge_domain_res(&mut self.pending_buf_res, &mut self.pending_buf_global, &buf_items[..n_buf]);
+        }
+        if scope & 2 != 0 {
+            let mut tex_items: [BarrierRes; 8] = [BarrierRes { handle: 0, buf: None }; 8];
+            let mut n_tex = 0usize;
+            for &item in res {
+                if item.buf.is_none() {
+                    if n_tex >= 8 {
+                        n_tex = 0;
+                        break;
+                    }
+                    tex_items[n_tex] = item;
+                    n_tex += 1;
+                }
+            }
+            Self::merge_domain_res(&mut self.pending_tex_res, &mut self.pending_tex_global, &tex_items[..n_tex]);
         }
     }
 
@@ -561,6 +654,8 @@ impl ComputeWave {
             self.buf_write_handles_overflow = false;
             self.unk_buf_r = false;
             self.unk_buf_w = false;
+            self.pending_buf_res.clear();
+            self.pending_buf_global = false;
             self.pending_barrier_scope &= !1;
             self.deferred_barrier_seen &= !1;
         }
@@ -569,15 +664,13 @@ impl ComputeWave {
             self.tex_writes.clear();
             self.unk_tex_r = false;
             self.unk_tex_w = false;
+            self.pending_tex_res.clear();
+            self.pending_tex_global = false;
             self.pending_barrier_scope &= !2;
             self.deferred_barrier_seen &= !2;
         }
         if self.pending_barrier_scope == 0 {
             self.pending_barrier_flags = 0;
-            self.pending_barrier_res.clear();
-            self.pending_barrier_gpu.clear();
-            self.pending_barrier_gpu_incomplete = false;
-            self.pending_barrier_global = false;
         }
     }
 
@@ -594,9 +687,9 @@ impl ComputeWave {
             || (acc.unk_buf_w && wave_any_buf)
             || (self.unk_buf_r && acc.writes_buf())
             || (acc.unk_buf_r && wave_w_buf)
-            || ranges_overlap(&self.buf_writes, &acc.buf_reads)
-            || ranges_overlap(&self.buf_writes, &acc.buf_writes)
-            || ranges_overlap(&self.buf_reads, &acc.buf_writes)
+            || ranges_overlap_w_r(&self.buf_writes, &acc.buf_reads)
+            || ranges_overlap_w_w(&self.buf_writes, &acc.buf_writes)
+            || ranges_overlap_w_r(&acc.buf_writes, &self.buf_reads)
         {
             scope |= 1;
         }
@@ -643,7 +736,7 @@ impl ComputeWave {
                 self.buf_write_handles.clear();
             } else if !self.buf_write_handles_overflow {
                 for &item in &acc.buf_write_handles {
-                    if !self.buf_write_handles.iter().any(|&(h, _)| h == item.0) {
+                    if !self.buf_write_handles.contains(&item) {
                         if self.buf_write_handles.len() >= 8 {
                             self.buf_write_handles_overflow = true;
                             self.buf_write_handles.clear();
@@ -1226,18 +1319,18 @@ impl Recording {
                     .is_some_and(|d| crate::metal::texture::texture(d.resource).is_some_and(|t| t.handle == handle)))
     }
 
-    fn emit_barrier_with_res(&mut self, flags: u64, res: &[(Handle, Option<(u64, u64)>)]) {
+    fn emit_barrier_with_res(&mut self, flags: u64, res: &[BarrierRes]) {
         if self.pass.is_some() && flags & Stream::BARRIER_NO_INDIRECT_BIT == 0 {
             self.pass_saw_ind_barrier = true;
         }
         if !res.is_empty() && res.len() <= 8 {
             let mut handles = [0u64; 8];
-            for (i, &(h, _)) in res.iter().enumerate() {
-                handles[i] = h;
+            for (i, item) in res.iter().enumerate() {
+                handles[i] = item.handle;
             }
             self.current.stream.barrier_resources(flags, &handles[..res.len()]);
-            for (i, &(_, fix)) in res.iter().enumerate() {
-                if let Some((va, len)) = fix {
+            for (i, item) in res.iter().enumerate() {
+                if let Some((va, _, len)) = item.buf {
                     self.current.stream.fix_handle(i, va, len);
                 }
             }
@@ -1291,20 +1384,48 @@ impl Recording {
         if !self.wave.active && self.wave.pending_barrier_scope == 0 {
             return;
         }
-        if self.wave.pending_barrier_scope != 0 {
-            let scope = self.wave.pending_barrier_scope;
-            let mut flags = self.wave.pending_barrier_flags;
-            if scope == 1 {
-                flags |= crate::metal::Stream::BARRIER_SCOPE_BUF_ONLY_BIT;
-            } else if scope == 2 {
-                flags |= crate::metal::Stream::BARRIER_SCOPE_TEX_ONLY_BIT
-                    | crate::metal::Stream::BARRIER_NO_INDIRECT_BIT;
-            }
-            if !self.wave.pending_barrier_global && !self.wave.pending_barrier_res.is_empty() {
-                let res = std::mem::take(&mut self.wave.pending_barrier_res);
-                self.emit_barrier_with_res(flags, &res);
+        let scope = self.wave.pending_barrier_scope;
+        if scope != 0 {
+            let base_flags = self.wave.pending_barrier_flags;
+            let buf_res = if scope & 1 != 0 && !self.wave.pending_buf_global && !self.wave.pending_buf_res.is_empty() {
+                Some(std::mem::take(&mut self.wave.pending_buf_res))
             } else {
-                self.current.stream.barrier_scoped(flags);
+                None
+            };
+            let tex_res = if scope & 2 != 0 && !self.wave.pending_tex_global && !self.wave.pending_tex_res.is_empty() {
+                Some(std::mem::take(&mut self.wave.pending_tex_res))
+            } else {
+                None
+            };
+            match (scope & 1 != 0, scope & 2 != 0, buf_res, tex_res) {
+                (true, true, Some(b), Some(t)) if b.len() + t.len() <= 8 => {
+                    let mut combined = b;
+                    combined.extend_from_slice(&t);
+                    self.emit_barrier_with_res(base_flags, &combined);
+                }
+                (true, true, None, None) => {
+                    self.current.stream.barrier_scoped(base_flags);
+                }
+                (has_b, has_t, b, t) => {
+                    if has_b {
+                        let bf = base_flags | crate::metal::Stream::BARRIER_SCOPE_BUF_ONLY_BIT;
+                        if let Some(br) = b {
+                            self.emit_barrier_with_res(bf, &br);
+                        } else {
+                            self.current.stream.barrier_scoped(bf);
+                        }
+                    }
+                    if has_t {
+                        let tf = base_flags
+                            | crate::metal::Stream::BARRIER_SCOPE_TEX_ONLY_BIT
+                            | crate::metal::Stream::BARRIER_NO_INDIRECT_BIT;
+                        if let Some(tr) = t {
+                            self.emit_barrier_with_res(tf, &tr);
+                        } else {
+                            self.current.stream.barrier_scoped(tf);
+                        }
+                    }
+                }
             }
         }
         self.wave.clear();
@@ -1379,24 +1500,20 @@ impl Recording {
                             let len = crate::shadow::buffer_holding(address, 1)
                                 .map_or(fallback, |(start, len)| (start + len - address).clamp(4, cap));
                             if let Some(pl) = self.translate_cached(address, len) {
-                                let range = (pl.gpu, pl.gpu.saturating_add(len));
+                                let end = pl.gpu.saturating_add(len);
                                 if is_uav {
-                                    acc.buf_writes.push(range);
-                                    if pl.handle != 0 && pl.left as u64 >= len && !acc.buf_write_handles_overflow {
-                                        if !acc.buf_write_handles.iter().any(|&(h, _)| h == pl.handle) {
-                                            if acc.buf_write_handles.len() < 8 {
-                                                acc.buf_write_handles.push((pl.handle, Some((address, len))));
-                                            } else {
-                                                acc.buf_write_handles_overflow = true;
-                                                acc.buf_write_handles.clear();
-                                            }
-                                        }
+                                    acc.buf_writes.push((pl.gpu, end, pl.handle));
+                                    if pl.handle != 0 && pl.left as u64 >= len {
+                                        acc.push_buf_write_handle(BarrierRes {
+                                            handle: pl.handle,
+                                            buf: Some((address, pl.gpu, len)),
+                                        });
                                     } else {
                                         acc.buf_write_handles_overflow = true;
                                         acc.buf_write_handles.clear();
                                     }
                                 } else {
-                                    acc.buf_reads.push(range);
+                                    acc.buf_reads.push((pl.gpu, end));
                                 }
                             } else {
                                 mark_unk(&mut acc, is_uav, false);
@@ -1405,7 +1522,8 @@ impl Recording {
                             mark_unk(&mut acc, is_uav, false);
                         }
                     }
-                    RootType::Table if u.stride == 0 => {
+                    RootType::Table if crate::pipeline::metal::barrier_opt_enabled() || u.stride == 0 => {
+                        let barrier_opt = crate::pipeline::metal::barrier_opt_enabled();
                         let resolved = match last_slot {
                             Some((s, h, st, en, sp, tw)) if s == u.slot => Some((h, st, en, sp, tw)),
                             _ => {
@@ -1434,15 +1552,28 @@ impl Recording {
                                 } else {
                                     (delta / step) as u32
                                 };
-                                let (gpu, bsize, tex) = twin.slot_resource(index);
+                                let (gpu, bsize, tex, buf_va) = twin.slot_resource(index);
                                 if gpu != 0 && bsize != 0 {
-                                    let range = (gpu, gpu.saturating_add(bsize));
+                                    let gend = gpu.saturating_add(bsize);
                                     if is_uav {
-                                        acc.buf_writes.push(range);
-                                        acc.buf_write_handles_overflow = true;
-                                        acc.buf_write_handles.clear();
+                                        if barrier_opt
+                                            && buf_va != 0
+                                            && let Some(pl) = self.translate_cached(buf_va, bsize)
+                                            && pl.handle != 0
+                                            && pl.left as u64 >= bsize
+                                        {
+                                            acc.buf_writes.push((gpu, gend, pl.handle));
+                                            acc.push_buf_write_handle(BarrierRes {
+                                                handle: pl.handle,
+                                                buf: Some((buf_va, gpu, bsize)),
+                                            });
+                                        } else {
+                                            acc.buf_writes.push((gpu, gend, 0));
+                                            acc.buf_write_handles_overflow = true;
+                                            acc.buf_write_handles.clear();
+                                        }
                                     } else {
-                                        acc.buf_reads.push(range);
+                                        acc.buf_reads.push((gpu, gend));
                                     }
                                 } else if tex != 0 {
                                     if is_uav {
@@ -1492,111 +1623,163 @@ impl Recording {
         let conflict = self.wave.conflicts_with(&self.wave.scratch);
         let want = self.wave.pending_barrier_scope | self.wave.deferred_barrier_seen;
         let mut emit_scope = want & conflict;
-        let mut deferred_res_skip = false;
-        // When a pending barrier names concrete handles, defer flushing it if
-        // this dispatch touches none of those handles/ranges (lets unrelated
-        // compute dispatches overlap concurrently on Apple Silicon).
-        if (emit_scope == 1 || emit_scope == 2)
-            && !self.wave.pending_barrier_global
-            && !self.wave.pending_barrier_res.is_empty()
+        let mut deferred_buf_skip = false;
+        let mut deferred_tex_skip = false;
+        // When a pending barrier names concrete handles in a domain, defer
+        // flushing that domain if this dispatch touches none of those
+        // handles/GPU-VA ranges (lets unrelated compute dispatches overlap).
+        if (emit_scope & 1) != 0
+            && !self.wave.pending_buf_global
+            && !self.wave.pending_buf_res.is_empty()
+            && !self.wave.scratch.unk_buf_r
+            && !self.wave.scratch.unk_buf_w
+            && self.wave.pending_buf_res.iter().all(|r| r.buf.is_some())
         {
-            if emit_scope == 2 && !self.wave.scratch.unk_tex_r && !self.wave.scratch.unk_tex_w {
-                let touches = self.wave.pending_barrier_res.iter().any(|&(h, _)| {
-                    self.wave.scratch.tex_reads.contains(&h) || self.wave.scratch.tex_writes.contains(&h)
-                });
-                if !touches {
-                    emit_scope = 0;
-                    deferred_res_skip = true;
-                }
-            } else if emit_scope == 1
-                && !self.wave.scratch.unk_buf_r
-                && !self.wave.scratch.unk_buf_w
-                && !self.wave.pending_barrier_gpu_incomplete
-                && !self.wave.pending_barrier_gpu.is_empty()
-                && self.wave.pending_barrier_res.iter().all(|&(_, r)| r.is_some())
-            {
-                let touches = ranges_overlap(&self.wave.pending_barrier_gpu, &self.wave.scratch.buf_reads)
-                    || ranges_overlap(&self.wave.pending_barrier_gpu, &self.wave.scratch.buf_writes);
-                if !touches {
-                    emit_scope = 0;
-                    deferred_res_skip = true;
-                }
+            let touches = self.wave.pending_buf_res.iter().any(|r| {
+                let (_, gpu_start, len) = r.buf.unwrap();
+                let gpu_end = gpu_start.saturating_add(len);
+                self.wave.scratch.buf_reads.iter().any(|&(s, e)| gpu_start < e && s < gpu_end)
+                    || self.wave.scratch.buf_writes.iter().any(|&(s, e, _)| gpu_start < e && s < gpu_end)
+            });
+            if !touches {
+                emit_scope &= !1;
+                deferred_buf_skip = true;
+            }
+        }
+        if (emit_scope & 2) != 0
+            && !self.wave.pending_tex_global
+            && !self.wave.pending_tex_res.is_empty()
+            && !self.wave.scratch.unk_tex_r
+            && !self.wave.scratch.unk_tex_w
+        {
+            let touches = self.wave.pending_tex_res.iter().any(|r| {
+                self.wave.scratch.tex_reads.contains(&r.handle)
+                    || self.wave.scratch.tex_writes.contains(&r.handle)
+            });
+            if !touches {
+                emit_scope &= !2;
+                deferred_tex_skip = true;
             }
         }
         if emit_scope != 0 {
-            let mut flags = self.wave.pending_barrier_flags;
-            if emit_scope == 1 {
-                flags |= crate::metal::Stream::BARRIER_SCOPE_BUF_ONLY_BIT;
-            } else if emit_scope == 2 {
-                flags |= crate::metal::Stream::BARRIER_SCOPE_TEX_ONLY_BIT
-                    | crate::metal::Stream::BARRIER_NO_INDIRECT_BIT;
-            }
-            if !self.wave.pending_barrier_global && !self.wave.pending_barrier_res.is_empty() {
-                let res = std::mem::take(&mut self.wave.pending_barrier_res);
-                self.wave.pending_barrier_gpu.clear();
-                self.wave.pending_barrier_gpu_incomplete = false;
-                self.emit_barrier_with_res(flags, &res);
-                // Remove synchronized handles from the active wave so later
-                // dispatches do not repeatedly re-barrier the same writes.
-                if emit_scope & 1 != 0 && !self.wave.unk_buf_w {
-                    self.wave.buf_write_handles.retain(|&(h, _)| !res.iter().any(|&(rh, _)| rh == h));
-                    if self.wave.buf_write_handles.is_empty() && !self.wave.buf_write_handles_overflow {
-                        self.wave.buf_writes.clear();
-                    }
-                }
-                if emit_scope & 2 != 0 && !self.wave.unk_tex_w {
-                    self.wave.tex_writes.retain(|&th| !res.iter().any(|&(rh, _)| rh == th));
-                }
-                self.wave.pending_barrier_scope &= !emit_scope;
-                self.wave.deferred_barrier_seen &= !emit_scope;
-                if self.wave.pending_barrier_scope == 0 {
-                    self.wave.pending_barrier_flags = 0;
-                    self.wave.pending_barrier_global = false;
-                }
-            } else {
-                // Even for NULL-resource UAV barriers, if every write in `emit_scope`
-                // has a concrete tracked Metal handle (<= 8 total), synchronize only
-                // those exact resources instead of draining the entire GPU.
-                let mut wave_res: Vec<(Handle, Option<(u64, u64)>)> = Vec::new();
-                let mut exact = true;
-                if emit_scope & 1 != 0 {
-                    if !self.wave.unk_buf_w && !self.wave.buf_write_handles_overflow && !self.wave.buf_write_handles.is_empty() {
-                        wave_res.extend_from_slice(&self.wave.buf_write_handles);
-                    } else {
-                        exact = false;
-                    }
-                }
-                if exact && emit_scope & 2 != 0 {
-                    if !self.wave.unk_tex_w && !self.wave.tex_writes.is_empty() {
-                        for &th in &self.wave.tex_writes {
-                            if th == 0 {
-                                exact = false;
-                                break;
-                            }
-                            if !wave_res.iter().any(|&(h, _)| h == th) {
-                                if wave_res.len() >= 8 {
-                                    exact = false;
-                                    break;
-                                }
-                                wave_res.push((th, None));
-                            }
-                        }
-                    } else {
-                        exact = false;
-                    }
-                }
-                if exact && !wave_res.is_empty() && wave_res.len() <= 8 {
-                    self.emit_barrier_with_res(flags, &wave_res);
+            let base_flags = self.wave.pending_barrier_flags;
+            let mut buf_plan: Option<(Option<Vec<BarrierRes>>, bool)> = None;
+            if emit_scope & 1 != 0 {
+                if !self.wave.pending_buf_global && !self.wave.pending_buf_res.is_empty() {
+                    let res = std::mem::take(&mut self.wave.pending_buf_res);
+                    buf_plan = Some((Some(res), false));
+                } else if !self.wave.unk_buf_w
+                    && !self.wave.buf_write_handles_overflow
+                    && !self.wave.buf_write_handles.is_empty()
+                    && self.wave.buf_write_handles.len() <= 8
+                {
+                    let res = self.wave.buf_write_handles.clone();
+                    buf_plan = Some((Some(res), true));
                 } else {
-                    self.current.stream.barrier_scoped(flags);
+                    buf_plan = Some((None, true));
                 }
-                self.wave.clear_domain(emit_scope);
             }
-        } else if !deferred_res_skip && self.wave.pending_barrier_scope != 0 {
-            // Elided explicit barrier: remember the domain crossed so any later
-            // dispatch in this wave that conflicts with earlier work still gets it.
-            self.wave.deferred_barrier_seen |= self.wave.pending_barrier_scope;
-            self.wave.pending_barrier_scope = 0;
+            let mut tex_plan: Option<(Option<Vec<BarrierRes>>, bool)> = None;
+            if emit_scope & 2 != 0 {
+                if !self.wave.pending_tex_global && !self.wave.pending_tex_res.is_empty() {
+                    let res = std::mem::take(&mut self.wave.pending_tex_res);
+                    tex_plan = Some((Some(res), false));
+                } else if !self.wave.unk_tex_w
+                    && !self.wave.tex_writes.is_empty()
+                    && self.wave.tex_writes.len() <= 8
+                    && self.wave.tex_writes.iter().all(|&th| th != 0)
+                {
+                    let mut res = Vec::with_capacity(self.wave.tex_writes.len());
+                    for &th in &self.wave.tex_writes {
+                        let item = BarrierRes { handle: th, buf: None };
+                        if !res.contains(&item) {
+                            res.push(item);
+                        }
+                    }
+                    tex_plan = Some((Some(res), true));
+                } else {
+                    tex_plan = Some((None, true));
+                }
+            }
+            match (&buf_plan, &tex_plan) {
+                (Some((Some(b), _)), Some((Some(t), _))) if b.len() + t.len() <= 8 => {
+                    let mut combined = Vec::with_capacity(b.len() + t.len());
+                    combined.extend_from_slice(b);
+                    combined.extend_from_slice(t);
+                    self.emit_barrier_with_res(base_flags, &combined);
+                }
+                (Some((None, _)), Some((None, _))) => {
+                    self.current.stream.barrier_scoped(base_flags);
+                }
+                _ => {
+                    if let Some((b_opt, _)) = &buf_plan {
+                        let bf = base_flags | crate::metal::Stream::BARRIER_SCOPE_BUF_ONLY_BIT;
+                        if let Some(br) = b_opt {
+                            self.emit_barrier_with_res(bf, br);
+                        } else {
+                            self.current.stream.barrier_scoped(bf);
+                        }
+                    }
+                    if let Some((t_opt, _)) = &tex_plan {
+                        let tf = base_flags
+                            | crate::metal::Stream::BARRIER_SCOPE_TEX_ONLY_BIT
+                            | crate::metal::Stream::BARRIER_NO_INDIRECT_BIT;
+                        if let Some(tr) = t_opt {
+                            self.emit_barrier_with_res(tf, tr);
+                        } else {
+                            self.current.stream.barrier_scoped(tf);
+                        }
+                    }
+                }
+            }
+            if let Some((b_opt, clear_all)) = buf_plan {
+                if clear_all {
+                    self.wave.clear_domain(1);
+                } else {
+                    if let Some(res) = b_opt
+                        && !self.wave.unk_buf_w
+                    {
+                        self.wave.buf_write_handles.retain(|item| !res.iter().any(|r| r.handle == item.handle));
+                        self.wave.buf_writes.retain(|&(_, _, h)| h == 0 || !res.iter().any(|r| r.handle == h));
+                        if self.wave.buf_write_handles.is_empty() && !self.wave.buf_write_handles_overflow {
+                            self.wave.buf_writes.clear();
+                        }
+                    }
+                    self.wave.pending_barrier_scope &= !1;
+                    self.wave.deferred_barrier_seen &= !1;
+                    self.wave.pending_buf_global = false;
+                }
+            }
+            if let Some((t_opt, clear_all)) = tex_plan {
+                if clear_all {
+                    self.wave.clear_domain(2);
+                } else {
+                    if let Some(res) = t_opt
+                        && !self.wave.unk_tex_w
+                    {
+                        self.wave.tex_writes.retain(|&th| !res.iter().any(|r| r.handle == th));
+                    }
+                    self.wave.pending_barrier_scope &= !2;
+                    self.wave.deferred_barrier_seen &= !2;
+                    self.wave.pending_tex_global = false;
+                }
+            }
+            if self.wave.pending_barrier_scope == 0 {
+                self.wave.pending_barrier_flags = 0;
+            }
+        }
+        // Any remaining non-conflicting pending barrier domain that was NOT
+        // selectively deferred by concrete handle check is carried forward in
+        // `deferred_barrier_seen` so a later conflicting dispatch still gets it.
+        if (emit_scope & 1) == 0 && !deferred_buf_skip && (self.wave.pending_barrier_scope & 1) != 0 {
+            self.wave.deferred_barrier_seen |= 1;
+            self.wave.pending_barrier_scope &= !1;
+        }
+        if (emit_scope & 2) == 0 && !deferred_tex_skip && (self.wave.pending_barrier_scope & 2) != 0 {
+            self.wave.deferred_barrier_seen |= 2;
+            self.wave.pending_barrier_scope &= !2;
+        }
+        if self.wave.pending_barrier_scope == 0 {
             self.wave.pending_barrier_flags = 0;
         }
         if was_active && (conflict == 0 || emit_scope != 0) {
@@ -2108,6 +2291,18 @@ impl Recording {
         };
         if self.pass == Some(key) {
             return true;
+        }
+        if merge_passes_enabled()
+            && self.pending_clears.is_empty()
+            && self.discarded.is_empty()
+            && let Some(open) = self.pass
+            && let Some(d) = self.depth
+        {
+            let has_stencil = crate::metal::texture::texture(d.resource)
+                .is_some_and(|t| format::has_stencil(t.format));
+            if can_keep_open_pass_for_dsv_flags(&open, &key, has_stencil) {
+                return true;
+            }
         }
         self.end_pass();
         let mut color_meta: Vec<Option<(Attachment, Arc<MetalTexture>, u32, u64)>> = Vec::with_capacity(self.colors.len());
@@ -3120,14 +3315,35 @@ extern "system" fn dispatch_x(this: This, x: u32, y: u32, z: u32, flags: u32) {
 }
 
 #[inline]
-fn transition_needs_compute_barrier(before: u32, after: u32) -> bool {
-    const COMPUTE_STATES: u32 = 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x0040_0000;
+fn transition_needs_compute_barrier_with(before: u32, after: u32, barrier_opt: bool) -> bool {
+    const COMPUTE_STATES: u32 = 0x1 | 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x0040_0000;
+    const LEGACY_COMPUTE_STATES: u32 = 0x8 | 0x40 | 0x200 | 0x400 | 0x800 | 0x0040_0000;
     const WRITE_STATES: u32 = 0x4 | 0x8 | 0x10 | 0x100 | 0x400 | 0x1000;
-    let touches_compute =
-        before == 0 || after == 0 || (before & COMPUTE_STATES) != 0 || (after & COMPUTE_STATES) != 0;
     let has_write =
         before == 0 || after == 0 || (before & WRITE_STATES) != 0 || (after & WRITE_STATES) != 0;
-    touches_compute && has_write
+    if !has_write {
+        return false;
+    }
+    if barrier_opt {
+        // Strictly non-compute prior states (e.g. RENDER_TARGET, DEPTH_WRITE,
+        // DEPTH_READ, PIXEL_SHADER_RESOURCE, INDEX_BUFFER, STREAM_OUT, RESOLVE_*)
+        // cannot have been produced or consumed inside an open Metal compute
+        // encoder; cross-encoder MTLFences already order Render/Blit -> Compute.
+        if before != 0 && (before & COMPUTE_STATES) == 0 {
+            return false;
+        }
+        true
+    } else {
+        before == 0
+            || after == 0
+            || (before & LEGACY_COMPUTE_STATES) != 0
+            || (after & LEGACY_COMPUTE_STATES) != 0
+    }
+}
+
+#[inline]
+fn transition_needs_compute_barrier(before: u32, after: u32) -> bool {
+    transition_needs_compute_barrier_with(before, after, crate::pipeline::metal::barrier_opt_enabled())
 }
 
 extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barrier) -> u32 {
@@ -3312,25 +3528,24 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             } else if !global_barrier && !needs_render_vertex_barrier {
                 flags |= crate::metal::Stream::BARRIER_RENDER_FRAG_ONLY_BIT;
             }
-            let mut res_handles: Vec<(Handle, Option<(u64, u64)>)> = Vec::new();
-            let mut res_gpu_ranges: Vec<(u64, u64)> = Vec::new();
+            let mut res_handles: Vec<BarrierRes> = Vec::new();
             if !global_barrier && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
                 let mut ok = true;
-                let mut push_handle = |h: Handle, fix: Option<(u64, u64)>| -> bool {
-                    if h == 0 {
+                let mut push_handle = |item: BarrierRes| -> bool {
+                    if item.handle == 0 {
                         return false;
                     }
-                    if !res_handles.iter().any(|&(eh, _)| eh == h) {
+                    if !res_handles.contains(&item) {
                         if res_handles.len() >= 8 {
                             return false;
                         }
-                        res_handles.push((h, fix));
+                        res_handles.push(item);
                     }
                     true
                 };
                 for &res in &touched {
                     if let Some(t) = crate::metal::texture::texture(res) {
-                        if !push_handle(t.handle, None) {
+                        if !push_handle(BarrierRes { handle: t.handle, buf: None }) {
                             ok = false;
                             break;
                         }
@@ -3342,7 +3557,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                         }
                         if let Some(tw) = t.depth_twin() {
                             for p in &tw.planes {
-                                if !push_handle(p.handle, None) {
+                                if !push_handle(BarrierRes { handle: p.handle, buf: None }) {
                                     ok = false;
                                     break;
                                 }
@@ -3362,8 +3577,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                         if let Some(pl) = r.translate_cached(va, len)
                             && pl.left as u64 >= len
                         {
-                            res_gpu_ranges.push((pl.gpu, pl.gpu.saturating_add(len)));
-                            if !push_handle(pl.handle, Some((va, len))) {
+                            if !push_handle(BarrierRes { handle: pl.handle, buf: Some((va, pl.gpu, len)) }) {
                                 ok = false;
                                 break;
                             }
@@ -3400,7 +3614,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                             crate::metal::Stream::merge_render_barrier_flags(r.wave.pending_barrier_flags, rflags);
                     }
                     r.wave.pending_barrier_scope |= scope;
-                    r.wave.merge_barrier_res(&res_handles, &res_gpu_ranges);
+                    r.wave.merge_barrier_res(scope, &res_handles);
                 }
             } else {
                 r.flush_compute_wave();
@@ -3500,6 +3714,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
     const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
     const ACCESS_READ_ONLY: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | ACCESS_NO_ACCESS;
     const SYNC_COMPUTE: u32 = BARRIER_SYNC_COMPUTE;
+    const SYNC_COMPUTE_PRODUCER: u32 = BARRIER_SYNC_COMPUTE;
     const SYNC_RENDER: u32 = BARRIER_SYNC_RENDER;
     const SYNC_RENDER_PRE_FRAG: u32 = BARRIER_SYNC_RENDER_PRE_FRAG;
     let pure_read = |a: u32| a != 0 && (a & !ACCESS_READ_ONLY) == 0;
@@ -3558,10 +3773,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                     }
                     need_barrier = true;
                     all_buffers = false;
-                    if ((tb.sync_before & SYNC_COMPUTE) != 0 && (tb.sync_after & SYNC_COMPUTE) != 0)
-                        || tb.access_before == 0
-                        || tb.access_after == 0
-                        || ((tb.access_before | tb.access_after) & ACCESS_UAV) != 0
+                    let barrier_opt = crate::pipeline::metal::barrier_opt_enabled();
+                    let comp_producer = !barrier_opt || (tb.sync_before & SYNC_COMPUTE_PRODUCER) != 0;
+                    if comp_producer
+                        && (((tb.sync_before & SYNC_COMPUTE) != 0 && (tb.sync_after & SYNC_COMPUTE) != 0)
+                            || tb.access_before == 0
+                            || tb.access_after == 0
+                            || ((tb.access_before | tb.access_after) & ACCESS_UAV) != 0)
                     {
                         needs_compute_barrier = true;
                     }
@@ -3610,10 +3828,13 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                     }
                     need_barrier = true;
                     all_textures = false;
-                    if ((bb.sync_before & SYNC_COMPUTE) != 0 && (bb.sync_after & SYNC_COMPUTE) != 0)
-                        || bb.access_before == 0
-                        || bb.access_after == 0
-                        || ((bb.access_before | bb.access_after) & ACCESS_UAV) != 0
+                    let barrier_opt = crate::pipeline::metal::barrier_opt_enabled();
+                    let comp_producer = !barrier_opt || (bb.sync_before & SYNC_COMPUTE_PRODUCER) != 0;
+                    if comp_producer
+                        && (((bb.sync_before & SYNC_COMPUTE) != 0 && (bb.sync_after & SYNC_COMPUTE) != 0)
+                            || bb.access_before == 0
+                            || bb.access_after == 0
+                            || ((bb.access_before | bb.access_after) & ACCESS_UAV) != 0)
                     {
                         needs_compute_barrier = true;
                     }
@@ -3702,25 +3923,24 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
             } else if !global_barrier && !needs_render_vertex_barrier {
                 flags |= crate::metal::Stream::BARRIER_RENDER_FRAG_ONLY_BIT;
             }
-            let mut res_handles: Vec<(Handle, Option<(u64, u64)>)> = Vec::new();
-            let mut res_gpu_ranges: Vec<(u64, u64)> = Vec::new();
+            let mut res_handles: Vec<BarrierRes> = Vec::new();
             if !global_barrier && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
                 let mut ok = true;
-                let mut push_handle = |h: Handle, fix: Option<(u64, u64)>| -> bool {
-                    if h == 0 {
+                let mut push_handle = |item: BarrierRes| -> bool {
+                    if item.handle == 0 {
                         return false;
                     }
-                    if !res_handles.iter().any(|&(eh, _)| eh == h) {
+                    if !res_handles.contains(&item) {
                         if res_handles.len() >= 8 {
                             return false;
                         }
-                        res_handles.push((h, fix));
+                        res_handles.push(item);
                     }
                     true
                 };
                 for &res in &touched {
                     if let Some(t) = crate::metal::texture::texture(res) {
-                        if !push_handle(t.handle, None) {
+                        if !push_handle(BarrierRes { handle: t.handle, buf: None }) {
                             ok = false;
                             break;
                         }
@@ -3732,7 +3952,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                         }
                         if let Some(tw) = t.depth_twin() {
                             for p in &tw.planes {
-                                if !push_handle(p.handle, None) {
+                                if !push_handle(BarrierRes { handle: p.handle, buf: None }) {
                                     ok = false;
                                     break;
                                 }
@@ -3752,8 +3972,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                         if let Some(pl) = r.translate_cached(va, len)
                             && pl.left as u64 >= len
                         {
-                            res_gpu_ranges.push((pl.gpu, pl.gpu.saturating_add(len)));
-                            if !push_handle(pl.handle, Some((va, len))) {
+                            if !push_handle(BarrierRes { handle: pl.handle, buf: Some((va, pl.gpu, len)) }) {
                                 ok = false;
                                 break;
                             }
@@ -3784,7 +4003,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                             crate::metal::Stream::merge_render_barrier_flags(r.wave.pending_barrier_flags, rflags);
                     }
                     r.wave.pending_barrier_scope |= scope;
-                    r.wave.merge_barrier_res(&res_handles, &res_gpu_ranges);
+                    r.wave.merge_barrier_res(scope, &res_handles);
                 }
             } else {
                 r.flush_compute_wave();
@@ -5059,6 +5278,7 @@ extern "system" fn sync(this: This, flags: u32, control: u32, address: u64, size
     with_state(this, |r| {
         r.flush_pending_clears();
         r.end_pass();
+        r.flush_compute_wave();
         r.current.stream.barrier();
     });
 }
@@ -5482,7 +5702,6 @@ mod tests {
         }
         assert_eq!(integer_channel_bits(mtl::RGB10A2_UINT), [10, 10, 10, 2]);
     }
-
     #[test]
     fn enhanced_barrier_sync_masks_include_all_shading_clear_uav_and_build_rtas() {
         const ALL_SHADING: u32 = 0x1000;
@@ -5501,5 +5720,127 @@ mod tests {
         assert_ne!(BARRIER_SYNC_RENDER_PRE_FRAG & NON_PIXEL_SHADING, 0);
         assert_eq!(BARRIER_SYNC_RENDER_PRE_FRAG & PIXEL_SHADING, 0);
         assert_eq!(BARRIER_SYNC_RENDER_PRE_FRAG & RENDER_TARGET, 0);
+    }
+
+    #[test]
+    fn compute_wave_checks_gpu_va_and_keeps_same_wrap_subranges() {
+        let mut wave = ComputeWave::default();
+        let mut acc1 = DispatchAccess::default();
+        // Two buffers in the same 32 MiB Metal wrap (handle = 42), distinct CPU/GPU VAs.
+        let b1 = BarrierRes { handle: 42, buf: Some((0x1000_0000, 0x8000_1000, 0x1000)) };
+        let b2 = BarrierRes { handle: 42, buf: Some((0x1000_2000, 0x8000_3000, 0x1000)) };
+        acc1.buf_writes.push((0x8000_1000, 0x8000_2000, 42));
+        acc1.buf_writes.push((0x8000_3000, 0x8000_4000, 42));
+        acc1.push_buf_write_handle(b1);
+        acc1.push_buf_write_handle(b2);
+        wave.record(&acc1);
+        assert_eq!(wave.buf_write_handles.len(), 2, "distinct subranges in same wrap must both stay tracked");
+
+        wave.pending_barrier_scope |= 1;
+        wave.merge_barrier_res(1, &[b1, b2]);
+        assert!(!wave.pending_buf_global);
+        assert_eq!(wave.pending_buf_res, vec![b1, b2]);
+
+        // Reading B2's GPU VA range must match B2; reading an unrelated GPU VA must not.
+        let touches_b2 = wave.pending_buf_res.iter().any(|r| {
+            let (_, gs, len) = r.buf.unwrap();
+            let ge = gs + len;
+            0x8000_3200u64 < ge && gs < 0x8000_3400u64
+        });
+        assert!(touches_b2, "GPU-VA overlap on second subrange must be detected");
+        let touches_other = wave.pending_buf_res.iter().any(|r| {
+            let (_, gs, len) = r.buf.unwrap();
+            let ge = gs + len;
+            0x8000_9000u64 < ge && gs < 0x8000_A000u64
+        });
+        assert!(!touches_other, "unrelated GPU-VA range must not match");
+    }
+
+    #[test]
+    fn compute_wave_splits_buffer_and_texture_pending_handles() {
+        let mut wave = ComputeWave::default();
+        let b1 = BarrierRes { handle: 100, buf: Some((0x2000_0000, 0x9000_0000, 0x1000)) };
+        let t1 = BarrierRes { handle: 200, buf: None };
+        wave.pending_barrier_scope |= 2;
+        wave.merge_barrier_res(2, &[t1]);
+        wave.pending_barrier_scope |= 1;
+        wave.merge_barrier_res(1, &[b1]);
+        assert_eq!(wave.pending_tex_res, vec![t1]);
+        assert_eq!(wave.pending_buf_res, vec![b1]);
+        assert!(!wave.pending_tex_global && !wave.pending_buf_global);
+
+        // Merging a global buffer barrier must NOT discard concrete texture handles.
+        wave.merge_barrier_res(1, &[]);
+        assert!(wave.pending_buf_global);
+        assert!(wave.pending_buf_res.is_empty());
+        assert!(!wave.pending_tex_global);
+        assert_eq!(wave.pending_tex_res, vec![t1]);
+
+        // Clearing domain 1 must preserve domain 2's concrete texture handles.
+        wave.clear_domain(1);
+        assert_eq!(wave.pending_barrier_scope, 2);
+        assert_eq!(wave.pending_tex_res, vec![t1]);
+    }
+
+    #[test]
+    fn transition_needs_compute_barrier_filters_strictly_non_compute_producers() {
+        const CBV: u32 = 0x1;
+        const RT: u32 = 0x4;
+        const UAV: u32 = 0x8;
+        const DEPTH_WRITE: u32 = 0x10;
+        const DEPTH_READ: u32 = 0x20;
+        const NON_PIXEL_SR: u32 = 0x40;
+        const PIXEL_SR: u32 = 0x80;
+        const COPY_DEST: u32 = 0x400;
+        const RESOLVE_DEST: u32 = 0x1000;
+
+        // Strictly non-compute prior states never ran in a compute encoder.
+        assert!(!transition_needs_compute_barrier_with(RT, NON_PIXEL_SR, true));
+        assert!(transition_needs_compute_barrier_with(RT, NON_PIXEL_SR, false));
+        assert!(!transition_needs_compute_barrier_with(RT, UAV, true));
+        assert!(!transition_needs_compute_barrier_with(DEPTH_WRITE, NON_PIXEL_SR, true));
+        assert!(!transition_needs_compute_barrier_with(DEPTH_WRITE, UAV, true));
+        assert!(!transition_needs_compute_barrier_with(DEPTH_READ, UAV, true));
+        assert!(!transition_needs_compute_barrier_with(PIXEL_SR, UAV, true));
+        assert!(!transition_needs_compute_barrier_with(RESOLVE_DEST, NON_PIXEL_SR, true));
+
+        // Compute-reachable prior states stay strictly ordered (RAW, WAR, WAW, multi-hop).
+        assert!(transition_needs_compute_barrier_with(UAV, NON_PIXEL_SR, true));
+        assert!(transition_needs_compute_barrier_with(UAV, RT, true));
+        assert!(transition_needs_compute_barrier_with(NON_PIXEL_SR, UAV, true));
+        assert!(transition_needs_compute_barrier_with(CBV, UAV, true));
+        assert!(transition_needs_compute_barrier_with(COPY_DEST, NON_PIXEL_SR, true));
+        assert!(transition_needs_compute_barrier_with(0, NON_PIXEL_SR, true));
+        assert!(transition_needs_compute_barrier_with(UAV, 0, true));
+
+        // Pure read-to-read never needs a write barrier.
+        assert!(!transition_needs_compute_barrier_with(NON_PIXEL_SR, PIXEL_SR, true));
+    }
+
+    #[test]
+    fn keep_open_pass_allows_writable_to_readonly_dsv_and_blocks_reverse() {
+        let mk = |dsv_flags: u32, mip: u32, color0: Option<(usize, [u32; 7])>| PassKey {
+            colors: [color0, None, None, None, None, None, None, None],
+            depth: Some((0x5000, [40, 3, 0, dsv_flags, mip, 0, 0])),
+            no_target_size: (0, 0),
+        };
+        let c0 = Some((0x1000, [28, 4, 0, 0, 0, 0, 0]));
+        let c1 = Some((0x2000, [28, 4, 0, 0, 0, 0, 0]));
+
+        // Depth-only: writable (0) -> read-only (1) keeps pass; reverse must reopen.
+        assert!(can_keep_open_pass_for_dsv_flags(&mk(0, 0, c0), &mk(1, 0, c0), false));
+        assert!(!can_keep_open_pass_for_dsv_flags(&mk(1, 0, c0), &mk(0, 0, c0), false));
+        assert!(can_keep_open_pass_for_dsv_flags(&mk(1, 0, c0), &mk(3, 0, c0), false));
+
+        // Depth+stencil: flags=0 or flags=1 (stencil writable) already stores both planes;
+        // flags=3 (both read-only) is DontCare and cannot upgrade back to writable.
+        assert!(can_keep_open_pass_for_dsv_flags(&mk(0, 0, c0), &mk(3, 0, c0), true));
+        assert!(can_keep_open_pass_for_dsv_flags(&mk(1, 0, c0), &mk(0, 0, c0), true));
+        assert!(!can_keep_open_pass_for_dsv_flags(&mk(3, 0, c0), &mk(0, 0, c0), true));
+        assert!(!can_keep_open_pass_for_dsv_flags(&mk(3, 0, c0), &mk(1, 0, c0), true));
+
+        // Different color target or depth mip must reopen.
+        assert!(!can_keep_open_pass_for_dsv_flags(&mk(0, 0, c0), &mk(1, 0, c1), false));
+        assert!(!can_keep_open_pass_for_dsv_flags(&mk(0, 0, c0), &mk(1, 1, c0), false));
     }
 }

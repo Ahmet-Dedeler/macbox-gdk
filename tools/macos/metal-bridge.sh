@@ -614,6 +614,7 @@ struct stream_stats {
     u64 res_commit_ns;
     u64 enc_cpu_ns;
     u64 enc_pre_ticks, enc_pass_ticks, enc_comp_ticks, enc_bar_ticks, enc_draw_ticks, enc_args_ticks, enc_other_ticks;
+    u64 rmerge_miss_not_pass, rmerge_miss_att, rmerge_miss_clear, rmerge_miss_store, rmerge_miss_ind;
     u64 last_report_ns;
     u64 hud_samples, hud_dips10, hud_dips5;
     double hud_fps_sum, hud_min_fps;
@@ -990,12 +991,16 @@ static void stats_maybe_report_locked(void)
         if (!tb.denom) mach_timebase_info(&tb);
         double tk_ms = ((double)tb.numer / (double)tb.denom) * 1e-6 / f;
         fprintf(stderr,
-                "macbox_metal: enc_cpu_split/frame (n=%llu): total=%.2fms pre=%.2fms pass=%.2fms comp=%.2fms bar=%.2fms draw=%.2fms args=%.2fms other=%.2fms\n",
+                "macbox_metal: enc_cpu_split/frame (n=%llu): total=%.2fms pre=%.2fms pass=%.2fms comp=%.2fms bar=%.2fms draw=%.2fms args=%.2fms other=%.2fms"
+                " | rmerge_miss(other=%.1f att=%.1f clr=%.1f store=%.1f ind=%.1f)\n",
                 gstats.frames, (gstats.enc_cpu_ns * 1e-6) / f,
                 gstats.enc_pre_ticks * tk_ms, gstats.enc_pass_ticks * tk_ms,
                 gstats.enc_comp_ticks * tk_ms, gstats.enc_bar_ticks * tk_ms,
                 gstats.enc_draw_ticks * tk_ms, gstats.enc_args_ticks * tk_ms,
-                gstats.enc_other_ticks * tk_ms);
+                gstats.enc_other_ticks * tk_ms,
+                gstats.rmerge_miss_not_pass / f, gstats.rmerge_miss_att / f,
+                gstats.rmerge_miss_clear / f, gstats.rmerge_miss_store / f,
+                gstats.rmerge_miss_ind / f);
     }
     if (st >= 2 && gprof_ts_set && device) {
         MTLTimestamp c1 = 0, g1 = 0;

@@ -4294,3 +4294,122 @@ fn halves_group_skip_matches_flattened_walk_bit_for_bit() {
         m.release(h);
     }
 }
+
+/// Live Metal verification of render-pass merging and compute-barrier bridge optimizations:
+/// - `K_END_PASS` merging `Store -> DontCare -> Store` across `NO_RENDER` barriers
+/// - `reusable_rpd` cleanly resetting color/depth attachments across varied pass layouts
+/// - `K_BARRIER` handle deduplication and trailing compute barrier elision before `K_PASS`/blit/EOS.
+#[test]
+fn merged_store_to_dontcare_passes_and_trailing_compute_barriers_preserve_outputs() {
+    let name = "merged_store_to_dontcare_passes_and_trailing_compute_barriers_preserve_outputs";
+    let Some(m) = bridge(name) else { return };
+
+    let mk_tex = |fmt: u64, usage: u64| {
+        m.texture(TextureArgs {
+            kind: 2,
+            format: fmt,
+            width: 4,
+            height: 4,
+            depth: 1,
+            layers: 1,
+            levels: 1,
+            samples: 1,
+            usage,
+            storage: 2,
+            ..Default::default()
+        })
+        .expect("texture")
+    };
+    let c0 = mk_tex(format::mtl::RGBA8_UNORM, 1 | 4);
+    let c1 = mk_tex(format::mtl::RGBA8_UNORM, 1 | 4);
+    let depth = mk_tex(format::mtl::DEPTH32_FLOAT, 1 | 4);
+
+    let rb_c0 = m.new_buffer(65536).expect("rb_c0");
+    let rb_c1 = m.new_buffer(65536).expect("rb_c1");
+    let rb_d = m.new_buffer(65536).expect("rb_d");
+    let cbuf = m.new_buffer(65536).expect("cbuf");
+
+    let att = |texture: Handle, load: u8, store: u8| super::stream::Attachment { texture, level: 0, slice: 0, load, store };
+    let mut s = Stream::default();
+
+    // Compute UAV fill followed by duplicate-handle resource barrier right before K_PASS
+    // (exercises both duplicate-handle dedup and trailing compute barrier elision).
+    s.clear_uav(0, cbuf.handle, 0, 8 | (1 << 32), 0, [0xCAFE_BABE, 0, 0, 0]);
+    s.barrier_resources(Stream::BARRIER_SCOPE_BUF_ONLY_BIT, &[cbuf.handle, cbuf.handle]);
+
+    // Pass 1: clear c0 + depth with Store.
+    s.pass(
+        &[(att(c0.handle, 1, 0), [0.25, 0.5, 0.75, 1.0])],
+        Some((att(depth.handle, 1, 0), 0.5)),
+        None,
+        (4, 4),
+        1,
+        1,
+    );
+    s.end_pass();
+    // Pass 2: same targets, depth Store -> DontCare (must merge and keep Store!).
+    s.pass(
+        &[(att(c0.handle, 0, 0), [0.0; 4])],
+        Some((att(depth.handle, 0, 1), 1.0)),
+        None,
+        (4, 4),
+        1,
+        1,
+    );
+    s.end_pass();
+    // Intervening NO_RENDER barrier + Pass 3: Load + Store on both c0 and depth.
+    s.barrier_scoped(Stream::BARRIER_NO_RENDER_BIT | Stream::BARRIER_SCOPE_BUF_ONLY_BIT);
+    s.pass(
+        &[(att(c0.handle, 0, 0), [0.0; 4])],
+        Some((att(depth.handle, 0, 0), 1.0)),
+        None,
+        (4, 4),
+        1,
+        1,
+    );
+    s.end_pass();
+    // Pass 4: 2 colors (c0 Load, c1 Clear), NO depth (tests reusable RPD depth reset).
+    s.pass(
+        &[
+            (att(c0.handle, 0, 0), [0.0; 4]),
+            (att(c1.handle, 1, 0), [1.0, 0.0, 0.5, 1.0]),
+        ],
+        None,
+        None,
+        (4, 4),
+        1,
+        1,
+    );
+    s.end_pass();
+    // Pass 5: depth-only Load+Store, NO colors (tests reusable RPD color reset).
+    s.pass(&[], Some((att(depth.handle, 0, 0), 0.0)), None, (4, 4), 1, 1);
+    s.end_pass();
+
+    s.download(c0.handle, 0, 0, [0, 0, 0], [4, 4, 1], rb_c0.handle, 0, 256, 256 * 4);
+    s.download(c1.handle, 0, 0, [0, 0, 0], [4, 4, 1], rb_c1.handle, 0, 256, 256 * 4);
+    s.download(depth.handle, 0, 0, [0, 0, 0], [4, 4, 1], rb_d.handle, 0, 256, 256 * 4);
+    // Trailing compute work + barrier at end-of-stream.
+    s.clear_uav(0, cbuf.handle, 32, 8 | (1 << 32), 0, [0x1234_5678, 0, 0, 0]);
+    s.barrier_scoped(Stream::BARRIER_SCOPE_BUF_ONLY_BIT);
+
+    let serial = m.submit(&mut s).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial, "GPU timed out");
+    assert_eq!(m.errors(), 0, "GPU command buffer error");
+
+    // SAFETY: GPU finished; read back first texels and compute buffer words.
+    unsafe {
+        let p_c0 = std::slice::from_raw_parts(rb_c0.cpu as *const u8, 4);
+        assert_eq!(p_c0, &[64, 128, 191, 255], "c0 color must survive merged passes");
+        let p_c1 = std::slice::from_raw_parts(rb_c1.cpu as *const u8, 4);
+        assert_eq!(p_c1, &[255, 0, 128, 255], "c1 clear color mismatch");
+        let p_d = std::slice::from_raw_parts(rb_d.cpu as *const u32, 4);
+        assert_eq!(p_d, &[0.5f32.to_bits(); 4], "depth must survive Store->DontCare->Store merge");
+        let words = std::slice::from_raw_parts(cbuf.cpu as *const u32, 16);
+        assert!(words[..8].iter().all(|&w| w == 0xCAFE_BABE), "first compute clear mismatch: {:?}", &words[..8]);
+        assert!(words[8..16].iter().all(|&w| w == 0x1234_5678), "trailing compute clear mismatch: {:?}", &words[8..16]);
+    }
+
+    for h in [c0.handle, c1.handle, depth.handle, rb_c0.handle, rb_c1.handle, rb_d.handle, cbuf.handle] {
+        m.release(h);
+    }
+}

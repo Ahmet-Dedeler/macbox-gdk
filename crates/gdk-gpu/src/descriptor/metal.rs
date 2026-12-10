@@ -167,6 +167,7 @@ const WRAP_CHUNK_SHIFT: usize = 10;
 #[derive(Default)]
 struct SlotMeta {
     wrap_id: u64,
+    buf_va: u64,
     null_view: u64,
     missed_va: u64,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
@@ -201,6 +202,7 @@ struct CachedMetalView {
     null_view: u64,
     tex_root: u64,
     wrap_id: u64,
+    buf_va: u64,
     owner: Option<Weak<crate::metal::texture::MetalTexture>>,
     texture: Option<Weak<crate::metal::texture::MetalTexture>>,
     depth: Option<(Weak<crate::metal::texture::MetalTexture>, bool)>,
@@ -215,6 +217,7 @@ struct ResolvedCachedView {
     null_view: u64,
     tex_root: u64,
     wrap_id: u64,
+    buf_va: u64,
     texture: Option<Arc<crate::metal::texture::MetalTexture>>,
     depth: Option<(Arc<crate::metal::texture::MetalTexture>, bool)>,
     typed_view: Option<Arc<TypedView>>,
@@ -394,6 +397,7 @@ fn resolve_cached_entry(cached: &CachedMetalView, sampler: bool, frame: u64) -> 
         null_view: cached.null_view,
         tex_root: cached.tex_root,
         wrap_id: cached.wrap_id,
+        buf_va: cached.buf_va,
         texture,
         depth,
         typed_view,
@@ -519,6 +523,8 @@ pub(crate) struct MetalHeap {
     slot_nulls: Box<[AtomicU64]>,
     /// Canonical root `MetalTexture::handle` for texture views in each slot (0 if none).
     slot_tex_root: Box<[AtomicU64]>,
+    /// Title virtual address for buffer views in each slot (0 if none or forgotten).
+    slot_buf_va: Box<[AtomicU64]>,
     /// Per-chunk 8-entry lock-free cache of `wrap_id`s already registered in
     /// [`USES`] for `(self, chunk)` (`Release`-stored only after `USES` insert).
     chunk_seen: Box<[[AtomicU64; 8]]>,
@@ -616,6 +622,7 @@ impl MetalHeap {
             slot_wraps,
             slot_nulls,
             slot_tex_root: (0..count as usize).map(|_| AtomicU64::new(0)).collect(),
+            slot_buf_va: (0..count as usize).map(|_| AtomicU64::new(0)).collect(),
             chunk_seen,
             slot_locks: (0..SLOT_LOCKS).map(|_| CachePadded::new(Mutex::new(HashMap::default()))).collect(),
             tex_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
@@ -701,20 +708,22 @@ impl MetalHeap {
         self.handle
     }
 
-    /// Lock-free resource identity for slot `index`: returns `(gpu_va, buf_bytes, tex_root)`.
-    /// Used by the compute barrier wave planner to detect buffer/texture hazards.
+    /// Lock-free resource identity for slot `index`: returns `(gpu_va, buf_bytes, tex_root, buf_va)`.
+    /// Used by the compute barrier wave planner to detect buffer/texture hazards and track
+    /// concrete Metal buffer handles for table-bound buffer UAVs.
     #[inline]
-    pub(crate) fn slot_resource(&self, index: u32) -> (u64, u64, u64) {
+    pub(crate) fn slot_resource(&self, index: u32) -> (u64, u64, u64, u64) {
         let idx = index as usize;
         if idx >= self.count as usize {
-            return (0, 0, 0);
+            return (0, 0, 0, 0);
         }
         let tex_root = self.slot_tex_root[idx].load(Ordering::Relaxed);
+        let buf_va = self.slot_buf_va[idx].load(Ordering::Relaxed);
         // SAFETY: `entries` holds `count` valid 24-byte `Entry` records for the lifetime of `self`.
         let e = unsafe { self.entries.add(idx).read_volatile() };
         let buf_size = e.metadata & 0xffff_ffff;
         let tex = if tex_root != 0 { tex_root } else if e.gpu == 0 { e.view } else { 0 };
-        (e.gpu, buf_size, tex)
+        (e.gpu, buf_size, tex, buf_va)
     }
 
     /// If slot `index` views a depth/stencil texture, returns `(texture, unordered)`.
@@ -1413,6 +1422,7 @@ impl MetalHeap {
         self.set_typed_slot(index, None);
         self.set_uav_buf_slot(index, None);
         self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
+        self.slot_buf_va[idx_u].store(0, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(0, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(0, Ordering::Relaxed);
         self.set_maybe_batched(index, unwritten_entry, false, old_tex.as_ref(), late_batch);
@@ -1495,6 +1505,7 @@ impl MetalHeap {
         self.set_typed_slot(index, None);
         self.set_uav_buf_slot(index, (unordered && va != 0 && size != 0).then_some((va, size)));
         self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
+        self.slot_buf_va[idx_u].store(if wrap_id != 0 { va } else { 0 }, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(wrap_id, Ordering::Release);
         let chunk = index >> WRAP_CHUNK_SHIFT;
@@ -1563,6 +1574,7 @@ impl MetalHeap {
         let mut old_depth = None;
         self.slot_nulls[idx_u].store(hit.null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(hit.wrap_id, Ordering::Release);
+        self.slot_buf_va[idx_u].store(hit.buf_va, Ordering::Relaxed);
         self.slot_tex_root[idx_u].store(hit.tex_root, Ordering::Relaxed);
         let chunk = index >> WRAP_CHUNK_SHIFT;
         let wrap_noted = (hit.wrap_id != 0 && !self.chunk_has_wrap(chunk, hit.wrap_id)).then_some((hit.wrap_id, chunk));
@@ -1682,6 +1694,7 @@ impl MetalHeap {
                 null_view,
                 tex_root: meta.cache_owner.as_ref().map_or(0, |t| t.handle),
                 wrap_id,
+                buf_va: meta.buf_va,
                 owner: meta.cache_owner.as_ref().map(Arc::downgrade),
                 texture: new_tex.as_ref().map(Arc::downgrade),
                 depth: new_depth.as_ref().map(|(t, u)| (Arc::downgrade(t), *u)),
@@ -1706,6 +1719,7 @@ impl MetalHeap {
         let defer_view = view.as_ref().is_some_and(|v| v.has_held());
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(wrap_id, Ordering::Release);
+        self.slot_buf_va[idx_u].store(meta.buf_va, Ordering::Relaxed);
         self.slot_tex_root[idx_u].store(meta.cache_owner.as_ref().map_or(0, |t| t.handle), Ordering::Relaxed);
         let chunk = index >> WRAP_CHUNK_SHIFT;
         let wrap_noted = (wrap_id != 0 && !self.chunk_has_wrap(chunk, wrap_id)).then_some((wrap_id, chunk));
@@ -2072,6 +2086,7 @@ fn forget_uses(wrap_id: u64) -> Vec<Arc<TypedView>> {
         for slot in first..last {
             if h.slot_wraps[slot].load(Ordering::Acquire) == wrap_id {
                 h.slot_wraps[slot].store(0, Ordering::Release);
+                h.slot_buf_va[slot].store(0, Ordering::Relaxed);
                 h.keys[slot].store(FORGOTTEN_KEY, Ordering::Release);
                 if let Some(tv) = h.take_typed_slot(slot as u32) {
                     dropped.push(tv);
@@ -2908,6 +2923,7 @@ fn buffer_view(at: u64, len: u64, desc: Option<&[u32; 10]>, unordered: bool, met
     let entry = match place {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
+            meta.buf_va = at + offset;
             if typed.is_none() && (p.left as u64) < size {
                 // Cut short: re-mirror this slot when the rest arrives.
                 meta.missed_va = cut_waits_on(at + offset, size);
@@ -3648,6 +3664,7 @@ pub(crate) fn evict_textures(targets: &[Arc<crate::metal::texture::MetalTexture>
                     }
                     crate::metal::texture::remove_slot(&old);
                     h.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
+                    h.slot_buf_va[idx_u].store(0, Ordering::Relaxed);
                     h.keys[idx_u].store(FORGOTTEN_KEY, Ordering::Release);
                     let null_view = h.slot_nulls[idx_u].load(Ordering::Relaxed);
                     let view = if null_view != 0 { null_view } else { default_stand };
@@ -3677,6 +3694,7 @@ fn buffer(address: u64, size: u64, meta: &mut SlotMeta) -> Entry {
     match crate::metal::memory::translate(address, size) {
         Some(p) => {
             meta.wrap_id = p.wrap_id;
+            meta.buf_va = address;
             meta.null_view = view;
             if (p.left as u64) < size {
                 // Cut short: re-mirror this slot when the rest arrives.
@@ -3878,6 +3896,7 @@ mod tests {
             buf_uav: None,
             tex_root: 0,
             wrap_id: 0,
+            buf_va: 0,
         };
         let mut shard = PlacedTexShard::new();
         for key in 0..=PLACED_TEX_CACHE_CAP as u64 {
@@ -3919,6 +3938,7 @@ mod tests {
             buf_uav: None,
             tex_root: 0,
             wrap_id: wid,
+            buf_va: 0,
         };
         let target_wid = 777_001;
         let sibling_wid = 777_002;
