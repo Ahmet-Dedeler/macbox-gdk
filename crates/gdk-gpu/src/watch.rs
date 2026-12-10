@@ -174,8 +174,8 @@ pub(crate) fn clean_bit(bit: Option<u32>) -> bool {
     static DRAIN: std::sync::LazyLock<bool> =
         std::sync::LazyLock::new(|| std::env::var("MACBOX_UNIX_WATCH_DRAIN").as_deref() != Ok("0"));
     if *DRAIN && unix_faults_pending() && HOLDING_DEPTH.with(|d| d.get() == 0) {
-        let mut held = GUARDS.write().unwrap_or_else(|e| e.into_inner());
-        drain_unix_faults(&mut held);
+        let map = map_read();
+        let _prot = prot_write(&map);
     }
     bit.is_some_and(|bit| DIRTY[bit as usize / 64].load(Ordering::Acquire) & 1 << (bit % 64) == 0)
 }
@@ -283,19 +283,29 @@ pub(crate) struct Tracked {
     untracked: Vec<(usize, usize)>,
 }
 
-struct Guards {
-    /// Blocks (pages) we made read-only.
-    protected: BTreeSet<usize>,
+/// Tracker-membership and physical-alias graph (mutated only by `track`,
+/// `Tracked::drop`, `title_memory_aliased`, and `title_memory_remapped` when
+/// unlinking aliases). Split out from [`ProtState`] so frequent `PROT.write()`
+/// operations (`on_write` faults, `protect_*_by_stripe`, `open_*_by_stripe`)
+/// acquire only `MAP.read()` and never block DirectStorage `MAP.read()` writers
+/// (`title_memory_written_pages`, `notify_written`, `writing`).
+///
+/// Strict lock order: `PAGE_LOCKS[s]` (ascending) -> `MAP` -> `PROT` -> `BUSY` -> `Changed`.
+struct MapState {
     /// The trackers holding each page.
     holders: BTreeMap<usize, Vec<Arc<Changed>>>,
-    /// Pages `[first, last)` of writes the guards do not see that are under
-    /// way ([`Writing`]): not guarded until they end, or the write fails.
-    busy: Vec<(usize, usize)>,
     /// Pages showing the same physical pages elsewhere, both ways, as the
     /// runtime told when it mapped them: a write at one marks the others,
     /// with no question to the runtime (whose lock its page mappings hold
     /// for long).
     alias_of: BTreeMap<usize, Vec<usize>>,
+}
+
+/// Page-protection state mutated by write faults and stripe guard/unguard
+/// operations while holding only `MAP.read()` + `PROT.write()`.
+struct ProtState {
+    /// Blocks (pages) we made read-only.
+    protected: BTreeSet<usize>,
     /// From 64bitMango 131721b7 (`MACBOX_VETTED_PAGES=1`): pages found to be
     /// the runtime's GPU memory when they were last guarded, with the page
     /// their region was known to end before: guarded again after a write
@@ -315,15 +325,186 @@ struct Guards {
 
 /// Number of pages whose `alias_of` list exceeds `MANY_VIEWS` (64). Maintained
 /// at every `alias_of` mutation so `take_many` / `take_guarded` skip the
-/// `split_many_views` `GUARDS.read()` pass completely when zero.
+/// `split_many_views` `MAP.read()` pass completely when zero.
 static MANY_VIEW_PAGES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
-impl Guards {
+static MAP: std::sync::RwLock<MapState> = std::sync::RwLock::new(MapState {
+    holders: BTreeMap::new(),
+    alias_of: BTreeMap::new(),
+});
+
+static PROT: std::sync::RwLock<ProtState> = std::sync::RwLock::new(ProtState {
+    protected: BTreeSet::new(),
+    vetted: BTreeMap::new(),
+    open: BTreeMap::new(),
+    #[cfg(feature = "diagnostics")]
+    written: BTreeSet::new(),
+    #[cfg(feature = "diagnostics")]
+    written_before: BTreeSet::new(),
+});
+
+/// Pages `[first, last)` of writes the guards do not see that are under way
+/// ([`Writing`], [`WritingRuns`]): kept in a dedicated lock separate from
+/// `MAP`/`PROT` so concurrent DirectStorage / `ReadFile` threads never take
+/// `MAP.write()` or `PROT.write()` just to register or clear an active write range.
+///
+/// Lock order: `PAGE_LOCKS[s]` -> `MAP` -> `PROT` -> `BUSY` (never acquire
+/// `MAP`, `PROT`, or `PAGE_LOCKS` while holding `BUSY`). Ordering against
+/// out-of-lock `VirtualProtect` relies on the `SeqCst` pair between
+/// `BUSY_COUNT` and `STRIPE_IN_FLIGHT[s]`.
+static BUSY: std::sync::RwLock<Vec<(usize, usize)>> = std::sync::RwLock::new(Vec::new());
+static BUSY_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Per-64 KiB-page refcount table (16 GiB direct-mapped wrap period, 2 MiB BSS)
+/// counting only genuinely watched states per page, split into two 32-bit halves:
+/// - low 32 bits (`+ 1`): `I[p in holders] + |{ y in alias_of[p] : y in holders }|`
+/// - high 32 bits (`+ (1 << 32)`): `I[p in protected]`
+///
+/// Maintained via atomic refcount updates under `MAP.write()` / `PROT.write()`
+/// (`SeqCst` on insert, `Release` on remove) so:
+/// - external writes touching unwatched pages skip `map_read()` lock-free;
+/// - external writes (`writing`, `Writing::drop`, `writing_runs`, `WritingRuns`)
+///   touching tracked-but-unprotected pages skip `prot_read()` lock-free.
+const WATCHED_BUCKET_SHIFT: usize = 0; // exact 64 KiB page
+const WATCHED_BUCKETS_LEN: usize = 262_144; // 16 GiB wrap period
+const WATCHED_SCAN_LIMIT: usize = 4_096; // 256 MiB fast bailout
+const PROTECTED_BUCKET_ONE: u64 = 1u64 << 32;
+static WATCHED_BUCKETS: [AtomicU64; WATCHED_BUCKETS_LEN] =
+    [const { AtomicU64::new(0) }; WATCHED_BUCKETS_LEN];
+
+#[inline]
+fn watched_inc(page: usize) {
+    WATCHED_BUCKETS[(page >> WATCHED_BUCKET_SHIFT) & (WATCHED_BUCKETS_LEN - 1)]
+        .fetch_add(1, Ordering::SeqCst);
+}
+
+#[inline]
+fn watched_dec(page: usize) {
+    WATCHED_BUCKETS[(page >> WATCHED_BUCKET_SHIFT) & (WATCHED_BUCKETS_LEN - 1)]
+        .fetch_sub(1, Ordering::Release);
+}
+
+#[inline]
+fn protected_inc(page: usize) {
+    WATCHED_BUCKETS[(page >> WATCHED_BUCKET_SHIFT) & (WATCHED_BUCKETS_LEN - 1)]
+        .fetch_add(PROTECTED_BUCKET_ONE, Ordering::SeqCst);
+}
+
+#[inline]
+fn protected_dec(page: usize) {
+    WATCHED_BUCKETS[(page >> WATCHED_BUCKET_SHIFT) & (WATCHED_BUCKETS_LEN - 1)]
+        .fetch_sub(PROTECTED_BUCKET_ONE, Ordering::Release);
+}
+
+#[inline]
+fn stripes_in_flight(first: usize, last: usize) -> bool {
+    let s0 = first >> PAGE_STRIPE_SHIFT;
+    let s1 = (last - 1) >> PAGE_STRIPE_SHIFT;
+    if s1 - s0 >= PAGE_STRIPES {
+        STRIPE_IN_FLIGHT.iter().any(|c| c.load(Ordering::SeqCst) > 0)
+    } else {
+        (s0..=s1).any(|s| STRIPE_IN_FLIGHT[s & (PAGE_STRIPES - 1)].load(Ordering::SeqCst) > 0)
+    }
+}
+
+#[inline]
+fn range_may_be_watched(first: usize, last: usize, include_in_flight: bool) -> bool {
+    if first >= last {
+        return false;
+    }
+    let b0 = first >> WATCHED_BUCKET_SHIFT;
+    let b1 = (last - 1) >> WATCHED_BUCKET_SHIFT;
+    if b1 - b0 >= WATCHED_SCAN_LIMIT {
+        return true;
+    }
+    for b in b0..=b1 {
+        if WATCHED_BUCKETS[b & (WATCHED_BUCKETS_LEN - 1)].load(Ordering::SeqCst) != 0 {
+            return true;
+        }
+    }
+    include_in_flight && stripes_in_flight(first, last)
+}
+
+#[cfg(any(not(feature = "diagnostics"), test))]
+#[inline]
+fn range_may_be_protected(first: usize, last: usize, include_in_flight: bool) -> bool {
+    if first >= last {
+        return false;
+    }
+    let b0 = first >> WATCHED_BUCKET_SHIFT;
+    let b1 = (last - 1) >> WATCHED_BUCKET_SHIFT;
+    if b1 - b0 >= WATCHED_SCAN_LIMIT {
+        return true;
+    }
+    for b in b0..=b1 {
+        if (WATCHED_BUCKETS[b & (WATCHED_BUCKETS_LEN - 1)].load(Ordering::SeqCst) >> 32) != 0 {
+            return true;
+        }
+    }
+    include_in_flight && stripes_in_flight(first, last)
+}
+
+impl ProtState {
+    #[inline]
+    fn insert_protected(&mut self, page: usize) -> bool {
+        if self.protected.insert(page) {
+            protected_inc(page);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline]
+    fn remove_protected(&mut self, page: usize) -> bool {
+        if self.protected.remove(&page) {
+            protected_dec(page);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl MapState {
     fn is_watched(&self, page: usize) -> bool {
         self.holders.contains_key(&page)
             || self.alias_of.get(&page).is_some_and(|o| o.iter().any(|a| self.holders.contains_key(a)))
     }
 
+    #[inline]
+    fn push_holder(&mut self, page: usize, changed: Arc<Changed>) {
+        let newly_held = {
+            let entry = self.holders.entry(page);
+            let vacant = matches!(entry, std::collections::btree_map::Entry::Vacant(_));
+            entry.or_default().push(changed);
+            vacant
+        };
+        if newly_held {
+            watched_inc(page);
+            // `alias_of` is strictly symmetric, so every `other` in `alias_of[page]`
+            // has the reverse edge `other -> page` that just gained a held target.
+            if let Some(others) = self.alias_of.get(&page) {
+                for &other in others {
+                    watched_inc(other);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn remove_holder_entry(&mut self, page: usize) {
+        if self.holders.remove(&page).is_some() {
+            watched_dec(page);
+            if let Some(others) = self.alias_of.get(&page) {
+                for &other in others {
+                    watched_dec(other);
+                }
+            }
+        }
+    }
+
+    #[inline]
     fn add_alias_link(&mut self, x: usize, y: usize) -> bool {
         let links = self.alias_of.entry(x).or_default();
         if links.contains(&y) {
@@ -334,6 +515,9 @@ impl Guards {
         if !was_many && links.len() > crate::nmt_pages::MANY_VIEWS {
             MANY_VIEW_PAGES.fetch_add(1, Ordering::Release);
         }
+        if self.holders.contains_key(&y) {
+            watched_inc(x);
+        }
         true
     }
 
@@ -342,39 +526,83 @@ impl Guards {
             if others.len() > crate::nmt_pages::MANY_VIEWS {
                 MANY_VIEW_PAGES.fetch_sub(1, Ordering::Release);
             }
+            let page_held = self.holders.contains_key(&page);
             for other in others {
-                if let Some(links) = self.alias_of.get_mut(&other) {
+                if self.holders.contains_key(&other) {
+                    watched_dec(page);
+                }
+                let (became_empty, removed) = if let Some(links) = self.alias_of.get_mut(&other) {
                     let was_many = links.len() > crate::nmt_pages::MANY_VIEWS;
+                    let before = links.len();
                     links.retain(|&p| p != page);
+                    let removed = before - links.len();
                     if was_many && links.len() <= crate::nmt_pages::MANY_VIEWS {
                         MANY_VIEW_PAGES.fetch_sub(1, Ordering::Release);
                     }
-                    if links.is_empty() {
-                        self.alias_of.remove(&other);
-                    }
                     unlinked.push(other);
+                    (links.is_empty(), removed)
+                } else {
+                    (false, 0)
+                };
+                if page_held {
+                    for _ in 0..removed {
+                        watched_dec(other);
+                    }
+                }
+                if became_empty {
+                    self.alias_of.remove(&other);
                 }
             }
         }
     }
 }
 
-/// From staged-copy macbox-recording-and-guards.patch: a reader-writer
-/// lock, taken shared by lookups that change nothing where
-/// `MACBOX_NMT_COPIES` asks for it ([`guards_read`]); everything else, and
-/// everything without the switch, takes it for writing ([`guards`]).
-static GUARDS: std::sync::RwLock<Guards> = std::sync::RwLock::new(Guards {
-    protected: BTreeSet::new(),
-    holders: BTreeMap::new(),
-    busy: Vec::new(),
-    alias_of: BTreeMap::new(),
-    vetted: BTreeMap::new(),
-    open: BTreeMap::new(),
-    #[cfg(feature = "diagnostics")]
-    written: BTreeSet::new(),
-    #[cfg(feature = "diagnostics")]
-    written_before: BTreeSet::new(),
-});
+#[inline]
+fn busy_push(first: usize, last: usize) {
+    let mut b = BUSY.write().unwrap_or_else(|e| e.into_inner());
+    b.push((first, last));
+    BUSY_COUNT.store(b.len(), Ordering::SeqCst);
+}
+
+#[inline]
+fn busy_push_many(runs: &[(usize, usize)]) {
+    let mut b = BUSY.write().unwrap_or_else(|e| e.into_inner());
+    b.extend_from_slice(runs);
+    BUSY_COUNT.store(b.len(), Ordering::SeqCst);
+}
+
+#[inline]
+fn busy_remove(first: usize, last: usize) {
+    let mut b = BUSY.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(i) = b.iter().position(|&r| r == (first, last)) {
+        b.swap_remove(i);
+    }
+    BUSY_COUNT.store(b.len(), Ordering::SeqCst);
+}
+
+#[inline]
+fn busy_remove_many(runs: &[(usize, usize)]) {
+    let mut b = BUSY.write().unwrap_or_else(|e| e.into_inner());
+    for &(first, last) in runs {
+        if let Some(i) = b.iter().position(|&r| r == (first, last)) {
+            b.swap_remove(i);
+        }
+    }
+    BUSY_COUNT.store(b.len(), Ordering::SeqCst);
+}
+
+#[inline]
+fn busy_read_if_any() -> Option<std::sync::RwLockReadGuard<'static, Vec<(usize, usize)>>> {
+    if BUSY_COUNT.load(Ordering::SeqCst) == 0 {
+        return None;
+    }
+    Some(BUSY.read().unwrap_or_else(|e| e.into_inner()))
+}
+
+#[inline]
+fn busy_contains(busy: &Option<std::sync::RwLockReadGuard<'static, Vec<(usize, usize)>>>, page: usize) -> bool {
+    busy.as_ref().is_some_and(|b| b.iter().any(|&(a, b)| (a..b).contains(&page)))
+}
 
 /// mac: since the last frame line, microseconds threads waited for the
 /// guard lock (in the title's write faults, elsewhere), microseconds in
@@ -637,35 +865,20 @@ thread_local! {
 }
 
 /// Per-4 MiB (64 × 64 KiB page) stripe locks serializing `VirtualProtect`
-/// syscalls per stripe completely outside the global `GUARDS` lock (512
-/// stripes = 2 GiB wrap so concurrent faults and takes rarely collide).
+/// syscalls per stripe completely outside `MAP`/`PROT` (1024 stripes = 4 GiB
+/// wrap period so unrelated streaming regions rarely hash-collide).
 ///
-/// Lock-order invariant: at most ONE `PAGE_LOCKS[s]` is ever held at a time,
-/// and it is ALWAYS acquired before `GUARDS` (never while holding `GUARDS`).
-const PAGE_STRIPES: usize = 512;
+/// Lock-order invariant: `PAGE_LOCKS` entries are ALWAYS acquired before
+/// `MAP`/`PROT` (never while holding `MAP`/`PROT`), and any caller holding
+/// multiple stripes acquires them in strictly ascending stripe index order.
+const PAGE_STRIPES: usize = 1024;
 const PAGE_STRIPE_SHIFT: usize = 6;
-const STRIPE_MASK_WORDS: usize = PAGE_STRIPES / 64;
 static PAGE_LOCKS: [Mutex<()>; PAGE_STRIPES] = [const { Mutex::new(()) }; PAGE_STRIPES];
-/// Nonzero while a thread holds `PAGE_LOCKS[s]` and may be mid-way through
-/// `VirtualProtect(PAGE_READONLY)` before publishing into `g.protected`, so
-/// `title_memory_remapped` / `drop_many` can skip unprotected quiescent stripes
-/// without acquiring `PAGE_LOCKS[s]` or a second `GUARDS.write()`.
-static PROTECTING_STRIPES: [AtomicU32; PAGE_STRIPES] = [const { AtomicU32::new(0) }; PAGE_STRIPES];
-
-struct ProtectingStripe(usize);
-
-impl ProtectingStripe {
-    fn enter(stripe: usize) -> Self {
-        PROTECTING_STRIPES[stripe].fetch_add(1, Ordering::AcqRel);
-        Self(stripe)
-    }
-}
-
-impl Drop for ProtectingStripe {
-    fn drop(&mut self) {
-        PROTECTING_STRIPES[self.0].fetch_sub(1, Ordering::Release);
-    }
-}
+/// Active holder count per stripe (0 or 1 while `PAGE_LOCKS[s]` is held).
+/// Lets `writing`, `title_memory_remapped`, and `Tracked::drop_many` skip
+/// locking stripes that have neither protected pages nor an in-flight
+/// `VirtualProtect`.
+static STRIPE_IN_FLIGHT: [AtomicU32; PAGE_STRIPES] = [const { AtomicU32::new(0) }; PAGE_STRIPES];
 
 #[inline]
 fn page_stripe(page: usize) -> usize {
@@ -673,11 +886,13 @@ fn page_stripe(page: usize) -> usize {
 }
 
 struct StripeLock {
+    stripe: usize,
     guard: Option<std::sync::MutexGuard<'static, ()>>,
 }
 
 impl Drop for StripeLock {
     fn drop(&mut self) {
+        STRIPE_IN_FLIGHT[self.stripe].fetch_sub(1, Ordering::Release);
         drop(self.guard.take());
         HOLDING_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
     }
@@ -695,8 +910,9 @@ fn page_lock(stripe: usize) -> StripeLock {
             g
         }
     };
+    STRIPE_IN_FLIGHT[stripe].fetch_add(1, Ordering::SeqCst);
     HOLDING_DEPTH.with(|d| d.set(d.get() + 1));
-    StripeLock { guard: Some(guard) }
+    StripeLock { stripe, guard: Some(guard) }
 }
 
 /// Blocks opened by faults taken under the guard lock, for its next holder
@@ -737,7 +953,7 @@ fn open_under_lock(page: usize) {
 }
 
 /// Consumer cursor for the lock-free Unix `SIGSEGV` dirty ring in `macbox_metal.so`.
-/// Guarded by `GUARDS` write lock (`drain_unix_faults` runs inside `guards()`).
+/// Guarded by `PROT` write lock (`drain_unix_faults` runs inside `prot_write`).
 static UNIX_WATCH_HEAD: AtomicU64 = AtomicU64::new(0);
 const UNIX_RING_MASK: u64 = (1u64 << 17) - 1;
 
@@ -761,7 +977,7 @@ fn unix_page_still_guarded(page: usize) -> bool {
     crate::metal::unix_watch_is_guarded(page).unwrap_or(true)
 }
 
-fn drain_unix_faults(held: &mut Guards) {
+fn drain_unix_faults(map: &MapState, prot: &mut ProtState) {
     let Some((ring_ptr, tail_ptr, _)) = crate::metal::unix_watch_ptrs() else {
         return;
     };
@@ -798,10 +1014,10 @@ fn drain_unix_faults(held: &mut Guards) {
         slot.store(0, Ordering::Relaxed);
         head = head.wrapping_add(1);
         let p = page as usize;
-        held.protected.remove(&p);
-        mark_changed_with_aliases(held, p, p + 1, true);
+        prot.remove_protected(p);
+        mark_changed_with_aliases(map, prot, p, p + 1, true);
         note_faulted(p);
-        if let Some(others) = held.alias_of.get(&p) {
+        if let Some(others) = map.alias_of.get(&p) {
             for &a in others {
                 note_faulted(a);
             }
@@ -817,16 +1033,112 @@ fn drain_unix_faults(held: &mut Guards) {
     }
 }
 
-/// The guard lock, held while this lives. With diagnostics, timed for the
-/// line that took it ([`held_times`]).
-struct Held {
-    guard: Option<std::sync::RwLockWriteGuard<'static, Guards>>,
+/// Exclusive `MAP` write guard (must never be acquired while holding `PROT`).
+struct MapHeld {
+    guard: Option<std::sync::RwLockWriteGuard<'static, MapState>>,
     hold_since: Option<std::time::Instant>,
     hold_line: u32,
     #[cfg(feature = "diagnostics")]
     since: std::time::Instant,
     #[cfg(feature = "diagnostics")]
     line: u32,
+}
+
+/// Shared `MAP` read guard.
+struct MapShared {
+    guard: Option<std::sync::RwLockReadGuard<'static, MapState>>,
+    hold_since: Option<std::time::Instant>,
+    hold_line: u32,
+}
+
+impl Drop for MapShared {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        HOLDING_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        record_guard_hold(self.hold_line, false, self.hold_since);
+    }
+}
+
+enum MapLook {
+    Shared(MapShared),
+    Sole(MapHeld),
+}
+
+impl std::ops::Deref for MapLook {
+    type Target = MapState;
+    fn deref(&self) -> &MapState {
+        match self {
+            MapLook::Shared(s) => s.guard.as_ref().expect("held until dropped"),
+            MapLook::Sole(h) => h,
+        }
+    }
+}
+
+impl std::ops::Deref for MapHeld {
+    type Target = MapState;
+    fn deref(&self) -> &MapState {
+        self.guard.as_ref().expect("held until dropped")
+    }
+}
+
+impl std::ops::DerefMut for MapHeld {
+    fn deref_mut(&mut self) -> &mut MapState {
+        self.guard.as_mut().expect("held until dropped")
+    }
+}
+
+/// Exclusive `PROT` write guard (always acquired after `MAP` by requiring `&MapState`).
+struct ProtHeld {
+    guard: Option<std::sync::RwLockWriteGuard<'static, ProtState>>,
+    hold_since: Option<std::time::Instant>,
+    hold_line: u32,
+    #[cfg(feature = "diagnostics")]
+    since: std::time::Instant,
+    #[cfg(feature = "diagnostics")]
+    line: u32,
+}
+
+/// Shared `PROT` read guard (always acquired after `MAP` by requiring `&MapState`).
+struct ProtShared {
+    guard: Option<std::sync::RwLockReadGuard<'static, ProtState>>,
+    hold_since: Option<std::time::Instant>,
+    hold_line: u32,
+}
+
+impl Drop for ProtShared {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        HOLDING_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        record_guard_hold(self.hold_line, false, self.hold_since);
+    }
+}
+
+enum ProtLook {
+    Shared(ProtShared),
+    Sole(ProtHeld),
+}
+
+impl std::ops::Deref for ProtLook {
+    type Target = ProtState;
+    fn deref(&self) -> &ProtState {
+        match self {
+            ProtLook::Shared(s) => s.guard.as_ref().expect("held until dropped"),
+            ProtLook::Sole(h) => h,
+        }
+    }
+}
+
+impl std::ops::Deref for ProtHeld {
+    type Target = ProtState;
+    fn deref(&self) -> &ProtState {
+        self.guard.as_ref().expect("held until dropped")
+    }
+}
+
+impl std::ops::DerefMut for ProtHeld {
+    fn deref_mut(&mut self) -> &mut ProtState {
+        self.guard.as_mut().expect("held until dropped")
+    }
 }
 
 /// A contended wait for the guard lock that began at `started`, timed
@@ -851,15 +1163,13 @@ fn waited_for_guards(started: std::time::Instant) -> u64 {
 }
 
 #[track_caller]
-fn guards() -> Held {
-    use std::sync::atomic::Ordering::AcqRel;
-    // mac: a wait for the lock is timed ([`TIMES`]).
-    let guard = match GUARDS.try_write() {
+fn map_write() -> MapHeld {
+    let guard = match MAP.try_write() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             let started = std::time::Instant::now();
-            let guard = GUARDS.write().unwrap_or_else(|e| e.into_inner());
+            let guard = MAP.write().unwrap_or_else(|e| e.into_inner());
             let us = waited_for_guards(started);
             DIAG[1].fetch_add(us, Ordering::Relaxed);
             guard
@@ -867,7 +1177,61 @@ fn guards() -> Held {
     };
     HOLDING_DEPTH.with(|d| d.set(d.get() + 1));
     let caller_line = std::panic::Location::caller().line();
-    let mut held = Held {
+    MapHeld {
+        guard: Some(guard),
+        hold_since: crate::metal::queue::stats_timing_on().then(std::time::Instant::now),
+        hold_line: caller_line,
+        #[cfg(feature = "diagnostics")]
+        since: std::time::Instant::now(),
+        #[cfg(feature = "diagnostics")]
+        line: caller_line,
+    }
+}
+
+#[track_caller]
+fn map_read() -> MapLook {
+    if !crate::nmt_copies::locks() {
+        return MapLook::Sole(map_write());
+    }
+    let guard = match MAP.try_read() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let started = std::time::Instant::now();
+            let guard = MAP.read().unwrap_or_else(|e| e.into_inner());
+            let us = waited_for_guards(started);
+            DIAG[1].fetch_add(us, Ordering::Relaxed);
+            guard
+        }
+    };
+    HOLDING_DEPTH.with(|d| d.set(d.get() + 1));
+    MapLook::Shared(MapShared {
+        guard: Some(guard),
+        hold_since: crate::metal::queue::stats_timing_on().then(std::time::Instant::now),
+        hold_line: std::panic::Location::caller().line(),
+    })
+}
+
+/// Acquires `PROT.write()` while caller already holds `MAP` (shared or exclusive),
+/// enforcing `MAP -> PROT` lock order at compile time and draining any pending
+/// nested-fault reopens (`OPENED_UNDER_LOCK`) and Unix `SIGSEGV` ring entries.
+#[track_caller]
+fn prot_write(map: &MapState) -> ProtHeld {
+    use std::sync::atomic::Ordering::AcqRel;
+    let guard = match PROT.try_write() {
+        Ok(guard) => guard,
+        Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+        Err(std::sync::TryLockError::WouldBlock) => {
+            let started = std::time::Instant::now();
+            let guard = PROT.write().unwrap_or_else(|e| e.into_inner());
+            let us = waited_for_guards(started);
+            DIAG[1].fetch_add(us, Ordering::Relaxed);
+            guard
+        }
+    };
+    HOLDING_DEPTH.with(|d| d.set(d.get() + 1));
+    let caller_line = std::panic::Location::caller().line();
+    let mut held = ProtHeld {
         guard: Some(guard),
         hold_since: crate::metal::queue::stats_timing_on().then(std::time::Instant::now),
         hold_line: caller_line,
@@ -881,122 +1245,92 @@ fn guards() -> Held {
             let page = slot.swap(0, AcqRel);
             if page != 0 {
                 // `open_under_lock` already restored `PAGE_READWRITE`.
-                held.protected.remove(&page);
-                mark_changed_with_aliases(&mut held, page, page + 1, false);
+                held.remove_protected(page);
+                note_faulted(page);
+                if let Some(others) = map.alias_of.get(&page) {
+                    for &a in others {
+                        note_faulted(a);
+                    }
+                }
+                mark_changed_with_aliases(map, &mut held, page, page + 1, false);
             }
         }
     }
-    drain_unix_faults(&mut held);
+    drain_unix_faults(map, &mut held);
     held
 }
 
-/// The guard lock held shared ([`guards_read`]).
-struct Shared {
-    guard: Option<std::sync::RwLockReadGuard<'static, Guards>>,
-    hold_since: Option<std::time::Instant>,
-    hold_line: u32,
-}
-
-impl Drop for Shared {
-    fn drop(&mut self) {
-        drop(self.guard.take());
-        HOLDING_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
-        record_guard_hold(self.hold_line, false, self.hold_since);
-    }
-}
-
-/// The guard lock held for a lookup: shared, or for writing without
-/// `MACBOX_NMT_COPIES=locks` (as before).
-enum Look {
-    Shared(Shared),
-    Sole(Held),
-}
-
-impl std::ops::Deref for Look {
-    type Target = Guards;
-    fn deref(&self) -> &Guards {
-        match self {
-            Look::Shared(s) => s.guard.as_ref().expect("held until dropped"),
-            Look::Sole(h) => h,
-        }
-    }
-}
-
-/// From staged-copy macbox-recording-and-guards.patch (`guards_read`): the
-/// guard lock for a lookup that changes nothing in it, shared with other
-/// lookups where `MACBOX_NMT_COPIES` asks for it (`crate::nmt_copies::
-/// locks`), else taken for writing as before. The trackers' own sets have
-/// their own locks, which are taken after this one either way.
-///
-/// Ours: a holder counts as holding the lock ([`HOLDING`]), so a fault of
-/// its own on a guarded block is opened and left for the next writer to
-/// mark ([`open_under_lock`]), as under the lock for writing; the blocks
-/// opened so that wait there ([`OPENED`]) until then. A shared holder takes
-/// only the trackers' locks after it, which no thread holds while it waits
-/// for the guard lock, so writers waiting cannot hang it; and it never takes
-/// the guard lock again before letting go (a writer waiting in between
-/// would hang them both).
 #[track_caller]
-fn guards_read() -> Look {
+fn prot_read(map: &MapState) -> ProtLook {
     if !crate::nmt_copies::locks() || unix_faults_pending() {
-        return Look::Sole(guards());
+        return ProtLook::Sole(prot_write(map));
     }
-    let guard = match GUARDS.try_read() {
+    let guard = match PROT.try_read() {
         Ok(guard) => guard,
         Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => {
             let started = std::time::Instant::now();
-            let guard = GUARDS.read().unwrap_or_else(|e| e.into_inner());
+            let guard = PROT.read().unwrap_or_else(|e| e.into_inner());
             let us = waited_for_guards(started);
             DIAG[1].fetch_add(us, Ordering::Relaxed);
             guard
         }
     };
     HOLDING_DEPTH.with(|d| d.set(d.get() + 1));
-    Look::Shared(Shared {
+    ProtLook::Shared(ProtShared {
         guard: Some(guard),
         hold_since: crate::metal::queue::stats_timing_on().then(std::time::Instant::now),
         hold_line: std::panic::Location::caller().line(),
     })
 }
 
-impl std::ops::Deref for Held {
-    type Target = Guards;
-    fn deref(&self) -> &Guards {
-        self.guard.as_ref().expect("held until dropped")
+#[inline]
+#[track_caller]
+fn prot_read_or_drain(map: &MapState) -> ProtLook {
+    if !has_pending_opens() {
+        prot_read(map)
+    } else {
+        ProtLook::Sole(prot_write(map))
     }
 }
 
-impl std::ops::DerefMut for Held {
-    fn deref_mut(&mut self) -> &mut Guards {
-        self.guard.as_mut().expect("held until dropped")
-    }
-}
-
-/// Per line taking the guard lock: the line, microseconds held in all, the
+/// Per line taking a guard write lock: the line, microseconds held in all, the
 /// longest hold (no allocation: the fault handler takes the lock).
 #[cfg(feature = "diagnostics")]
 static HELD: [[std::sync::atomic::AtomicU64; 3]; 16] =
     [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 16];
 
-impl Drop for Held {
+#[cfg(feature = "diagnostics")]
+fn record_held(since: std::time::Instant, line: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    let us = since.elapsed().as_micros() as u64;
+    let line = u64::from(line);
+    if let Some(slot) = HELD
+        .iter()
+        .find(|s| s[0].load(Relaxed) == line || s[0].compare_exchange(0, line, Relaxed, Relaxed).is_ok())
+    {
+        slot[1].fetch_add(us, Relaxed);
+        slot[2].fetch_max(us, Relaxed);
+    }
+}
+
+impl Drop for MapHeld {
     fn drop(&mut self) {
         drop(self.guard.take());
         HOLDING_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
         record_guard_hold(self.hold_line, true, self.hold_since);
         #[cfg(feature = "diagnostics")]
-        {
-            use std::sync::atomic::Ordering::Relaxed;
-            let us = self.since.elapsed().as_micros() as u64;
-            let line = u64::from(self.line);
-            if let Some(slot) = HELD
-                .iter()
-                .find(|s| s[0].load(Relaxed) == line || s[0].compare_exchange(0, line, Relaxed, Relaxed).is_ok())
-            {
-                slot[1].fetch_add(us, Relaxed);
-                slot[2].fetch_max(us, Relaxed);
-            }
-        }
+        record_held(self.since, self.line);
+    }
+}
+
+impl Drop for ProtHeld {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        HOLDING_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        record_guard_hold(self.hold_line, true, self.hold_since);
+        #[cfg(feature = "diagnostics")]
+        record_held(self.since, self.line);
     }
 }
 
@@ -1088,31 +1422,37 @@ pub(crate) fn track_as_many(reqs: &[(usize, usize, bool)], kind: crate::nmt_page
         return (0..reqs.len()).map(|_| None).collect();
     }
     install();
-    let mut g = guards();
-    let check_open = OPEN_PAGES.load(Ordering::Relaxed) > 0;
-    let mut to_close = Vec::new();
-    for item in prepared.iter().flatten() {
-        let (_, _, pages, _, changed) = item;
-        for &page in pages {
-            g.holders.entry(page).or_default().push(changed.clone());
-            if check_open {
-                if g.open.contains_key(&page) && (kind == crate::nmt_pages::Kind::Heap || g.holders[&page].len() > 64) {
-                    to_close.push(page);
-                }
-                if let Some(others) = g.alias_of.get(&page) {
-                    for &a in others {
-                        if g.open.contains_key(&a) {
-                            to_close.push(a);
+    {
+        let mut map = map_write();
+        let check_open = OPEN_PAGES.load(Ordering::Relaxed) > 0;
+        let mut to_close = Vec::new();
+        let prot_opt = check_open.then(|| prot_read(&map));
+        for item in prepared.iter().flatten() {
+            let (_, _, pages, _, changed) = item;
+            for &page in pages {
+                map.push_holder(page, changed.clone());
+                if let Some(prot) = &prot_opt {
+                    if prot.open.contains_key(&page) && (kind == crate::nmt_pages::Kind::Heap || map.holders[&page].len() > 64) {
+                        to_close.push(page);
+                    }
+                    if let Some(others) = map.alias_of.get(&page) {
+                        for &a in others {
+                            if prot.open.contains_key(&a) {
+                                to_close.push(a);
+                            }
                         }
                     }
                 }
             }
         }
+        drop(prot_opt);
+        if !to_close.is_empty() {
+            let mut prot = prot_write(&map);
+            for a in to_close {
+                close(&map, &mut prot, a);
+            }
+        }
     }
-    for a in to_close {
-        close(&mut g, a);
-    }
-    drop(g);
     prepared
         .into_iter()
         .map(|item| {
@@ -1127,7 +1467,7 @@ pub(crate) fn track_as_many(reqs: &[(usize, usize, bool)], kind: crate::nmt_page
 }
 
 /// Batched [`track`] for many texture ranges: computes `runtime_pages` outside
-/// `GUARDS` and registers every tracker's pages under one `GUARDS.write()` hold.
+/// `MAP`/`PROT` and registers every tracker's pages under one `MAP.write()` hold.
 pub(crate) fn track_many(reqs: &[(usize, usize, bool)]) -> Vec<Option<Tracked>> {
     track_as_many(reqs, crate::nmt_pages::Kind::Texture)
 }
@@ -1165,29 +1505,36 @@ fn track_as(start: usize, len: usize, views: bool, kind: crate::nmt_pages::Kind)
         kind,
         std::sync::atomic::AtomicBool::new(false),
     ));
-    let mut g = guards();
-    for &page in &pages {
-        g.holders.entry(page).or_default().push(changed.clone());
-    }
-    if OPEN_PAGES.load(Ordering::Relaxed) > 0 {
-        let mut to_close = Vec::new();
+    {
+        let mut map = map_write();
         for &page in &pages {
-            if g.open.contains_key(&page) && (kind == crate::nmt_pages::Kind::Heap || g.holders[&page].len() > 64) {
-                to_close.push(page);
-            }
-            if let Some(others) = g.alias_of.get(&page) {
-                for &a in others {
-                    if g.open.contains_key(&a) {
-                        to_close.push(a);
+            map.push_holder(page, changed.clone());
+        }
+        if OPEN_PAGES.load(Ordering::Relaxed) > 0 {
+            let mut to_close = Vec::new();
+            {
+                let prot = prot_read(&map);
+                for &page in &pages {
+                    if prot.open.contains_key(&page) && (kind == crate::nmt_pages::Kind::Heap || map.holders[&page].len() > 64) {
+                        to_close.push(page);
+                    }
+                    if let Some(others) = map.alias_of.get(&page) {
+                        for &a in others {
+                            if prot.open.contains_key(&a) {
+                                to_close.push(a);
+                            }
+                        }
                     }
                 }
             }
-        }
-        for a in to_close {
-            close(&mut g, a);
+            if !to_close.is_empty() {
+                let mut prot = prot_write(&map);
+                for a in to_close {
+                    close(&map, &mut prot, a);
+                }
+            }
         }
     }
-    drop(g);
     Some(Tracked {
         start,
         end,
@@ -1378,7 +1725,7 @@ fn protect_rw_runs(pages: &[usize]) {
 }
 
 /// Groups sorted, deduped page numbers by their [`page_stripe`], preserving
-/// ascending page order within each stripe.
+/// ascending page order within each stripe and ascending stripe order.
 fn group_by_stripe(pages: &[usize]) -> Vec<(usize, Vec<usize>)> {
     if pages.is_empty() {
         return Vec::new();
@@ -1398,29 +1745,107 @@ fn group_by_stripe(pages: &[usize]) -> Vec<(usize, Vec<usize>)> {
         }
         i = j;
     }
+    by.sort_unstable_by_key(|(s, _)| *s);
     by
 }
 
-/// Opens unheld `free` pages (sorted, deduped) outside `GUARDS` by locking
-/// each stripe's `PAGE_LOCKS[s]` before removing from `g.protected` and
-/// calling `VirtualProtect(PAGE_READWRITE)`.
+/// Opens unheld `free` pages (sorted, deduped) outside `MAP`/`PROT` by locking
+/// strictly ascending stripe chunks (`8 stripes / 16 pages`) before removing
+/// from `prot.protected` and calling `VirtualProtect(PAGE_READWRITE)`.
 fn open_free_pages_by_stripe(free: &[usize]) {
-    for (stripe, spages) in group_by_stripe(free) {
-        let _pl = page_lock(stripe);
-        let to_open: Vec<usize> = {
-            let mut g = guards();
+    let stripes = group_by_stripe(free);
+    const MAX_BATCH_STRIPES: usize = 8;
+    const MAX_BATCH_PAGES: usize = 16;
+    let mut stripe_locks: Vec<StripeLock> = Vec::with_capacity(MAX_BATCH_STRIPES);
+    let mut s_idx = 0usize;
+    while s_idx < stripes.len() {
+        let batch_start = s_idx;
+        let mut batch_pages = 0usize;
+        while s_idx < stripes.len()
+            && (s_idx - batch_start) < MAX_BATCH_STRIPES
+            && (s_idx == batch_start || batch_pages + stripes[s_idx].1.len() <= MAX_BATCH_PAGES)
+        {
+            batch_pages += stripes[s_idx].1.len();
+            s_idx += 1;
+        }
+        let chunk = &stripes[batch_start..s_idx];
+        debug_assert!(chunk.windows(2).all(|w| w[0].0 < w[1].0));
+        stripe_locks.clear();
+        for &(stripe, _) in chunk {
+            stripe_locks.push(page_lock(stripe));
+        }
+        let mut to_open: Vec<usize> = {
+            let map = map_read();
+            let mut prot = prot_write(&map);
             let mut out = Vec::new();
-            for &page in &spages {
-                if g.holders.contains_key(&page) {
-                    continue;
+            for (_, spages) in chunk {
+                for &page in spages {
+                    if map.holders.contains_key(&page) {
+                        continue;
+                    }
+                    let watched_elsewhere = map
+                        .alias_of
+                        .get(&page)
+                        .is_some_and(|o| o.iter().any(|p| map.holders.contains_key(p)));
+                    if !watched_elsewhere {
+                        prot.vetted.remove(&page);
+                        forget_opened(page, page + 1);
+                        forget_faulted(page, page + 1);
+                        if prot.remove_protected(page) {
+                            out.push(page);
+                        }
+                    }
                 }
-                let watched_elsewhere =
-                    g.alias_of.get(&page).is_some_and(|o| o.iter().any(|p| g.holders.contains_key(p)));
-                if !watched_elsewhere {
-                    g.vetted.remove(&page);
-                    forget_opened(page, page + 1);
-                    forget_faulted(page, page + 1);
-                    if g.protected.remove(&page) {
+            }
+            out
+        };
+        if !to_open.is_empty() {
+            if chunk.len() > 1 {
+                to_open.sort_unstable();
+            }
+            protect_rw_runs(&to_open);
+        }
+        stripe_locks.clear();
+    }
+}
+
+/// Opens any protected pages among `pages` (sorted, deduped) outside `MAP`/`PROT`,
+/// locking strictly ascending stripe chunks (`8 stripes / 16 pages`). When
+/// `remark` is true, any page still found protected under `PAGE_LOCKS[s]` is
+/// re-marked changed (with aliases) so a concurrent `take` that raced in
+/// cannot swallow the notification.
+fn open_pages_by_stripe(pages: &[usize], remark: bool, save: bool) {
+    let stripes = group_by_stripe(pages);
+    const MAX_BATCH_STRIPES: usize = 8;
+    const MAX_BATCH_PAGES: usize = 16;
+    let mut stripe_locks: Vec<StripeLock> = Vec::with_capacity(MAX_BATCH_STRIPES);
+    let mut s_idx = 0usize;
+    while s_idx < stripes.len() {
+        let batch_start = s_idx;
+        let mut batch_pages = 0usize;
+        while s_idx < stripes.len()
+            && (s_idx - batch_start) < MAX_BATCH_STRIPES
+            && (s_idx == batch_start || batch_pages + stripes[s_idx].1.len() <= MAX_BATCH_PAGES)
+        {
+            batch_pages += stripes[s_idx].1.len();
+            s_idx += 1;
+        }
+        let chunk = &stripes[batch_start..s_idx];
+        debug_assert!(chunk.windows(2).all(|w| w[0].0 < w[1].0));
+        stripe_locks.clear();
+        for &(stripe, _) in chunk {
+            stripe_locks.push(page_lock(stripe));
+        }
+        let mut to_open: Vec<usize> = {
+            let map = map_read();
+            let mut prot = prot_write(&map);
+            let mut out = Vec::new();
+            for (_, spages) in chunk {
+                for &page in spages {
+                    if prot.remove_protected(page) {
+                        if remark {
+                            mark_changed_with_aliases(&map, &mut prot, page, page + 1, save);
+                        }
                         out.push(page);
                     }
                 }
@@ -1428,126 +1853,131 @@ fn open_free_pages_by_stripe(free: &[usize]) {
             out
         };
         if !to_open.is_empty() {
+            if chunk.len() > 1 {
+                to_open.sort_unstable();
+            }
             protect_rw_runs(&to_open);
         }
+        stripe_locks.clear();
     }
 }
 
-/// Opens any protected pages among `pages` (sorted, deduped) outside `GUARDS`,
-/// locking one stripe at a time. When `remark` is true, any page still found
-/// protected under `PAGE_LOCKS[s]` is re-marked changed (with aliases) so a
-/// concurrent `take` that raced in cannot swallow the notification.
-fn open_pages_by_stripe(pages: &[usize], remark: bool, save: bool) {
-    for (stripe, spages) in group_by_stripe(pages) {
-        let _pl = page_lock(stripe);
-        let to_open: Vec<usize> = {
-            let mut g = guards();
-            let mut out = Vec::new();
-            for &page in &spages {
-                if g.protected.remove(&page) {
-                    if remark {
-                        mark_changed_with_aliases(&mut g, page, page + 1, save);
+/// Collects the sorted, deduped stripe indices overlapped by `ranges` that
+/// actually require `page_lock(s)`: any stripe holding a protected page in
+/// `ranges`, plus (when `include_in_flight` is true) any overlapped stripe
+/// currently executing an out-of-`MAP`/`PROT` `VirtualProtect`.
+fn needed_stripes_for_ranges(prot: &ProtState, ranges: &[(usize, usize)], include_in_flight: bool) -> Vec<usize> {
+    let mut stripes = Vec::new();
+    for &(first, last) in ranges {
+        if first >= last {
+            continue;
+        }
+        for &p in prot.protected.range(first..last) {
+            stripes.push(page_stripe(p));
+        }
+        if include_in_flight {
+            let s0 = first >> PAGE_STRIPE_SHIFT;
+            let s1 = (last - 1) >> PAGE_STRIPE_SHIFT;
+            if s1 - s0 >= PAGE_STRIPES {
+                for (s, cell) in STRIPE_IN_FLIGHT.iter().enumerate() {
+                    if cell.load(Ordering::SeqCst) > 0 {
+                        stripes.push(s);
                     }
-                    out.push(page);
                 }
+            } else {
+                for s in s0..=s1 {
+                    let idx = s & (PAGE_STRIPES - 1);
+                    if STRIPE_IN_FLIGHT[idx].load(Ordering::SeqCst) > 0 {
+                        stripes.push(idx);
+                    }
+                }
+            }
+        }
+    }
+    stripes.sort_unstable();
+    stripes.dedup();
+    stripes
+}
+
+/// For every stripe in sorted `stripes`, acquires strictly ascending chunks of
+/// up to 8 `PAGE_LOCKS[s]` entries so any in-flight `VirtualProtect` on those
+/// stripes (`on_write` opening or `take` guarding) completes, then removes any
+/// still-protected pages in `ranges` belonging to those stripes under one
+/// `MAP.read() + PROT.write()` hold (re-marking them changed) and restores
+/// `PAGE_READWRITE` outside `MAP`/`PROT`. When `clear_vetted` is true (remap),
+/// also clears stale `prot.vetted` entries and `OPENED_BLOCKS` in those ranges
+/// while holding the chunk's stripe locks.
+fn open_ranges_in_stripes(ranges: &[(usize, usize)], stripes: &[usize], save: bool, clear_vetted: bool) {
+    debug_assert!(stripes.windows(2).all(|w| w[0] < w[1]));
+    const MAX_BATCH_STRIPES: usize = 8;
+    let mut stripe_locks: Vec<StripeLock> = Vec::with_capacity(MAX_BATCH_STRIPES);
+    let use_locks = crate::nmt_copies::locks();
+    for chunk in stripes.chunks(MAX_BATCH_STRIPES) {
+        stripe_locks.clear();
+        for &s in chunk {
+            stripe_locks.push(page_lock(s));
+        }
+        let to_open: Vec<usize> = {
+            let map = map_read();
+            if use_locks && !has_pending_opens() {
+                let prot = prot_read(&map);
+                let check_vetted = clear_vetted && !prot.vetted.is_empty();
+                let any_hit = ranges.iter().any(|&(first, last)| {
+                    prot.protected.range(first..last).any(|&p| chunk.contains(&page_stripe(p)))
+                        || (check_vetted
+                            && prot.vetted.range(first..last).any(|(&p, _)| chunk.contains(&page_stripe(p))))
+                });
+                if !any_hit {
+                    drop(prot);
+                    drop(map);
+                    stripe_locks.clear();
+                    continue;
+                }
+            }
+            let mut prot = prot_write(&map);
+            let mut out = Vec::new();
+            let check_vetted = clear_vetted && !prot.vetted.is_empty();
+            for &(first, last) in ranges {
+                for &p in prot.protected.range(first..last) {
+                    if chunk.contains(&page_stripe(p)) {
+                        out.push(p);
+                    }
+                }
+                if check_vetted {
+                    let stale_vetted: Vec<usize> = prot
+                        .vetted
+                        .range(first..last)
+                        .map(|(&p, _)| p)
+                        .filter(|&p| chunk.contains(&page_stripe(p)))
+                        .collect();
+                    for p in stale_vetted {
+                        prot.vetted.remove(&p);
+                        forget_opened(p, p + 1);
+                    }
+                }
+            }
+            out.sort_unstable();
+            out.dedup();
+            for &p in &out {
+                prot.remove_protected(p);
+                mark_changed_with_aliases(&map, &mut prot, p, p + 1, save);
             }
             out
         };
         if !to_open.is_empty() {
             protect_rw_runs(&to_open);
         }
+        stripe_locks.clear();
     }
-}
-
-/// For every 4 MiB stripe set in `stripe_mask`, acquires `PAGE_LOCKS[s]` so
-/// any in-flight `VirtualProtect` on that stripe (`on_write` opening or `take`
-/// guarding) completes, then removes any still-protected pages in `ranges`
-/// belonging to stripe `s` under `GUARDS` (re-marking them changed) and
-/// restores `PAGE_READWRITE` outside `GUARDS`. When `clear_vetted` is true
-/// (remap), also clears stale `g.vetted` entries and `OPENED_BLOCKS` in those
-/// ranges while holding `PAGE_LOCKS[s]`.
-fn open_ranges_with_mask(
-    ranges: &[(usize, usize)],
-    mut stripe_mask: [u64; STRIPE_MASK_WORDS],
-    save: bool,
-    clear_vetted: bool,
-) {
-    for (word_idx, word) in stripe_mask.iter_mut().enumerate() {
-        while *word != 0 {
-            let bit = word.trailing_zeros() as usize;
-            *word &= *word - 1;
-            let s = word_idx * 64 + bit;
-            let _pl = page_lock(s);
-            let to_open: Vec<usize> = {
-                let mut g = guards();
-                let mut out = Vec::new();
-                for &(first, last) in ranges {
-                    for &p in g.protected.range(first..last) {
-                        if page_stripe(p) == s {
-                            out.push(p);
-                        }
-                    }
-                    if clear_vetted {
-                        let stale_vetted: Vec<usize> = g
-                            .vetted
-                            .range(first..last)
-                            .map(|(&p, _)| p)
-                            .filter(|&p| page_stripe(p) == s)
-                            .collect();
-                        for p in stale_vetted {
-                            g.vetted.remove(&p);
-                            forget_opened(p, p + 1);
-                        }
-                    }
-                }
-                out.sort_unstable();
-                out.dedup();
-                for &p in &out {
-                    g.protected.remove(&p);
-                    mark_changed_with_aliases(&mut g, p, p + 1, save);
-                }
-                out
-            };
-            if !to_open.is_empty() {
-                protect_rw_runs(&to_open);
-            }
-        }
-    }
-}
-
-fn stripe_mask_for_ranges(ranges: &[(usize, usize)]) -> [u64; STRIPE_MASK_WORDS] {
-    let mut mask = [0u64; STRIPE_MASK_WORDS];
-    for &(first, last) in ranges {
-        if first >= last {
-            continue;
-        }
-        let s0 = first >> PAGE_STRIPE_SHIFT;
-        let s1 = (last - 1) >> PAGE_STRIPE_SHIFT;
-        if s1 - s0 >= PAGE_STRIPES {
-            return [u64::MAX; STRIPE_MASK_WORDS];
-        }
-        for s in s0..=s1 {
-            let idx = s & (PAGE_STRIPES - 1);
-            mask[idx >> 6] |= 1u64 << (idx & 63);
-        }
-    }
-    mask
-}
-
-/// For every 4 MiB stripe overlapped by `ranges` (each `[first, last)` in
-/// pages), synchronizes with any in-flight `VirtualProtect` on that stripe and
-/// opens any protected pages in `ranges`.
-fn open_ranges_by_stripe(ranges: &[(usize, usize)], save: bool, clear_vetted: bool) {
-    let mask = stripe_mask_for_ranges(ranges);
-    open_ranges_with_mask(ranges, mask, save, clear_vetted);
 }
 
 /// Filters sorted, deduped candidate pages down to those that are no longer
 /// watched directly or through any alias and still need stripe-locked
-/// unguarding (currently in `g.protected` or with a concurrent `protect_*`
-/// in flight on their stripe). Clears `g.open` / `g.vetted` / opened+faulted
-/// caches immediately for unwatched pages that do not need a stripe lock.
-fn collect_unwatched_pages(g: &mut Guards, mut candidates: Vec<usize>) -> Vec<usize> {
+/// unguarding (currently in `prot.protected` or with an in-flight
+/// `VirtualProtect` on their stripe). Clears `prot.open` / `prot.vetted` /
+/// opened+faulted caches immediately for unwatched pages that do not need a
+/// stripe lock.
+fn collect_unwatched_pages(map: &MapState, prot: &mut ProtState, mut candidates: Vec<usize>) -> Vec<usize> {
     if candidates.is_empty() {
         return Vec::new();
     }
@@ -1555,16 +1985,16 @@ fn collect_unwatched_pages(g: &mut Guards, mut candidates: Vec<usize>) -> Vec<us
     candidates.dedup();
     let mut need_stripe = Vec::new();
     for page in candidates {
-        if g.is_watched(page) {
+        if map.is_watched(page) {
             continue;
         }
-        if g.open.remove(&page).is_some() {
+        if prot.open.remove(&page).is_some() {
             OPEN_PAGES.fetch_sub(1, Ordering::Relaxed);
         }
-        if g.protected.contains(&page) || PROTECTING_STRIPES[page_stripe(page)].load(Ordering::Acquire) != 0 {
+        if prot.protected.contains(&page) || STRIPE_IN_FLIGHT[page_stripe(page)].load(Ordering::SeqCst) != 0 {
             need_stripe.push(page);
         } else {
-            g.vetted.remove(&page);
+            prot.vetted.remove(&page);
             forget_opened(page, page + 1);
             forget_faulted(page, page + 1);
         }
@@ -1573,27 +2003,30 @@ fn collect_unwatched_pages(g: &mut Guards, mut candidates: Vec<usize>) -> Vec<us
 }
 
 impl Tracked {
-    /// Drops many trackers in one `GUARDS` hold, then coalesces `VirtualProtect`
-    /// calls across adjacent freed pages (and any newly orphaned alias pages)
-    /// per stripe outside `GUARDS`.
+    /// Drops many trackers in one `MAP.write()` hold, then coalesces
+    /// `VirtualProtect` calls across adjacent freed pages (and any newly
+    /// orphaned alias pages) per stripe outside `MAP`/`PROT`.
     pub(crate) fn drop_many(mut trackers: Vec<Tracked>) {
         if trackers.is_empty() {
             return;
         }
         let free = {
-            let mut g = guards();
+            let mut map = map_write();
             let mut freed_held = Vec::new();
             for t in &mut trackers {
                 if t.start >= t.end {
                     continue;
                 }
                 for page in t.start / PAGE..t.end.div_ceil(PAGE) {
-                    if let Some(holders) = g.holders.get_mut(&page) {
+                    let became_empty = if let Some(holders) = map.holders.get_mut(&page) {
                         holders.retain(|c| !Arc::ptr_eq(c, &t.changed));
-                        if holders.is_empty() {
-                            g.holders.remove(&page);
-                            freed_held.push(page);
-                        }
+                        holders.is_empty()
+                    } else {
+                        false
+                    };
+                    if became_empty {
+                        map.remove_holder_entry(page);
+                        freed_held.push(page);
                     }
                 }
                 t.start = 0;
@@ -1604,21 +2037,22 @@ impl Tracked {
             } else {
                 freed_held.sort_unstable();
                 freed_held.dedup();
+                let mut prot = prot_write(&map);
                 let mut candidates = Vec::with_capacity(freed_held.len());
                 for &page in &freed_held {
-                    if g.open.remove(&page).is_some() {
+                    if prot.open.remove(&page).is_some() {
                         OPEN_PAGES.fetch_sub(1, Ordering::Relaxed);
                     }
                     candidates.push(page);
-                    if let Some(others) = g.alias_of.get(&page) {
+                    if let Some(others) = map.alias_of.get(&page) {
                         for &other in others {
-                            if !g.holders.contains_key(&other) {
+                            if !map.holders.contains_key(&other) {
                                 candidates.push(other);
                             }
                         }
                     }
                 }
-                collect_unwatched_pages(&mut g, candidates)
+                collect_unwatched_pages(&map, &mut prot, candidates)
             }
         };
         if !free.is_empty() {
@@ -1640,35 +2074,39 @@ impl Drop for Tracked {
             return;
         }
         let free = {
-            let mut g = guards();
+            let mut map = map_write();
             let mut freed_held = Vec::new();
             for page in self.start / PAGE..self.end.div_ceil(PAGE) {
-                if let Some(holders) = g.holders.get_mut(&page) {
+                let became_empty = if let Some(holders) = map.holders.get_mut(&page) {
                     holders.retain(|c| !Arc::ptr_eq(c, &self.changed));
-                    if holders.is_empty() {
-                        g.holders.remove(&page);
-                        freed_held.push(page);
-                    }
+                    holders.is_empty()
+                } else {
+                    false
+                };
+                if became_empty {
+                    map.remove_holder_entry(page);
+                    freed_held.push(page);
                 }
             }
             if freed_held.is_empty() {
                 Vec::new()
             } else {
+                let mut prot = prot_write(&map);
                 let mut candidates = Vec::with_capacity(freed_held.len());
                 for &page in &freed_held {
-                    if g.open.remove(&page).is_some() {
+                    if prot.open.remove(&page).is_some() {
                         OPEN_PAGES.fetch_sub(1, Ordering::Relaxed);
                     }
                     candidates.push(page);
-                    if let Some(others) = g.alias_of.get(&page) {
+                    if let Some(others) = map.alias_of.get(&page) {
                         for &other in others {
-                            if !g.holders.contains_key(&other) {
+                            if !map.holders.contains_key(&other) {
                                 candidates.push(other);
                             }
                         }
                     }
                 }
-                collect_unwatched_pages(&mut g, candidates)
+                collect_unwatched_pages(&map, &mut prot, candidates)
             }
         };
         if !free.is_empty() {
@@ -1795,12 +2233,13 @@ impl Tracked {
 /// `opening` are the pages to mark changed in every tracker holding them, and
 /// `to_vp` are those (plus aliases) currently in `g.protected` that the caller
 /// must open via [`open_pages_by_stripe`] outside `GUARDS`.
-fn keep_open(g: &mut Guards, whole: &mut Vec<usize>, hot: &[usize]) -> (Vec<usize>, Vec<usize>) {
+fn keep_open(map: &MapState, prot: &mut ProtState, whole: &mut Vec<usize>, hot: &[usize]) -> (Vec<usize>, Vec<usize>) {
     let mut opening = Vec::new();
     let mut closing = Vec::new();
     let mut alias_pages_to_open = Vec::new();
+    let busy_guard = busy_read_if_any();
     whole.retain(|&p| {
-        if let Some(takes) = g.open.get(&p) {
+        if let Some(takes) = prot.open.get(&p) {
             let next = takes.fetch_add(1, Ordering::Relaxed).saturating_add(1);
             OPEN_COUNTS[2].fetch_add(1, Ordering::Relaxed);
             if next >= RECHECK {
@@ -1810,8 +2249,8 @@ fn keep_open(g: &mut Guards, whole: &mut Vec<usize>, hot: &[usize]) -> (Vec<usiz
             return false;
         }
         let page_ok = |q: usize| {
-            !g.busy.iter().any(|&(a, b)| (a..b).contains(&q))
-                && g.holders.get(&q).is_none_or(|hs| {
+            !busy_contains(&busy_guard, q)
+                && map.holders.get(&q).is_none_or(|hs| {
                     // Descriptor heaps are synced 25-40x per frame: keeping a heap
                     // page open forces re-scanning 2,048 slots on every submission.
                     // Frame-windowed streaks ensure only genuinely per-frame dynamic
@@ -1826,12 +2265,12 @@ fn keep_open(g: &mut Guards, whole: &mut Vec<usize>, hot: &[usize]) -> (Vec<usiz
                 })
         };
         let eligible = hot.binary_search(&p).is_ok()
-            && g.holders.contains_key(&p)
+            && map.holders.contains_key(&p)
             && page_ok(p)
-            && g.alias_of.get(&p).is_none_or(|others| others.iter().all(|&a| page_ok(a)));
+            && map.alias_of.get(&p).is_none_or(|others| others.iter().all(|&a| page_ok(a)));
         if eligible {
             opening.push(p);
-            if let Some(others) = g.alias_of.get(&p) {
+            if let Some(others) = map.alias_of.get(&p) {
                 for &a in others {
                     alias_pages_to_open.push(a);
                 }
@@ -1839,30 +2278,31 @@ fn keep_open(g: &mut Guards, whole: &mut Vec<usize>, hot: &[usize]) -> (Vec<usiz
         }
         !eligible
     });
+    drop(busy_guard);
     for p in closing {
-        close(g, p);
+        close(map, prot, p);
     }
     let mut to_vp = Vec::new();
     let mut extra_open = Vec::new();
     for a in alias_pages_to_open {
-        if g.protected.contains(&a) {
+        if prot.protected.contains(&a) {
             to_vp.push(a);
         }
-        if g.holders.contains_key(&a) && !g.open.contains_key(&a) {
+        if map.holders.contains_key(&a) && !prot.open.contains_key(&a) {
             extra_open.push(a);
         }
     }
     for &p in &opening {
-        if g.protected.contains(&p) {
+        if prot.protected.contains(&p) {
             to_vp.push(p);
         }
-        if g.open.insert(p, AtomicU32::new(0)).is_none() {
+        if prot.open.insert(p, AtomicU32::new(0)).is_none() {
             OPEN_PAGES.fetch_add(1, Ordering::Relaxed);
             OPEN_COUNTS[0].fetch_add(1, Ordering::Relaxed);
         }
     }
     for a in extra_open {
-        if g.open.insert(a, AtomicU32::new(0)).is_none() {
+        if prot.open.insert(a, AtomicU32::new(0)).is_none() {
             OPEN_PAGES.fetch_add(1, Ordering::Relaxed);
             OPEN_COUNTS[0].fetch_add(1, Ordering::Relaxed);
         }
@@ -1876,28 +2316,28 @@ fn keep_open(g: &mut Guards, whole: &mut Vec<usize>, hot: &[usize]) -> (Vec<usiz
 /// An open page (and any open aliases sharing its physical page) is guarded
 /// again at its next take: no longer open, and its streaks start again (it
 /// stays changed in every tracker holding it).
-fn close(g: &mut Guards, page: usize) {
-    if g.open.remove(&page).is_none() {
+fn close(map: &MapState, prot: &mut ProtState, page: usize) {
+    if prot.open.remove(&page).is_none() {
         return;
     }
     OPEN_PAGES.fetch_sub(1, Ordering::Relaxed);
     OPEN_COUNTS[1].fetch_add(1, Ordering::Relaxed);
-    for c in g.holders.get(&page).into_iter().flatten() {
+    for c in map.holders.get(&page).into_iter().flatten() {
         c.4.lock().unwrap_or_else(|e| e.into_inner()).remove(&page);
     }
-    let open_aliases: Vec<usize> = g
+    let open_aliases: Vec<usize> = map
         .alias_of
         .get(&page)
         .into_iter()
         .flatten()
         .copied()
-        .filter(|a| g.open.contains_key(a))
+        .filter(|a| prot.open.contains_key(a))
         .collect();
     for a in open_aliases {
-        if g.open.remove(&a).is_some() {
+        if prot.open.remove(&a).is_some() {
             OPEN_PAGES.fetch_sub(1, Ordering::Relaxed);
             OPEN_COUNTS[1].fetch_add(1, Ordering::Relaxed);
-            for c in g.holders.get(&a).into_iter().flatten() {
+            for c in map.holders.get(&a).into_iter().flatten() {
                 c.4.lock().unwrap_or_else(|e| e.into_inner()).remove(&a);
             }
         }
@@ -2009,21 +2449,22 @@ fn zero_copy_pages(pages: &[usize]) -> Vec<usize> {
 /// that address, whether it is zero-copy memory (asked without waiting: the
 /// handler never waits for another lock) and whether it is shown at more
 /// than `MANY_VIEWS` addresses. No allocation.
-fn count_fault(g: &Guards, page: usize) {
+fn count_fault(map: &MapState, page: usize) {
     if !crate::nmt_pages::counting() {
         return;
     }
-    let kinds = g.holders.get(&page).into_iter().flatten().fold(0u8, |k, c| k | (1 << c.5 as u8));
-    let many = g.alias_of.get(&page).is_some_and(|o| o.len() > crate::nmt_pages::MANY_VIEWS);
+    let kinds = map.holders.get(&page).into_iter().flatten().fold(0u8, |k, c| k | (1 << c.5 as u8));
+    let many = map.alias_of.get(&page).is_some_and(|o| o.len() > crate::nmt_pages::MANY_VIEWS);
     let aliased = crate::shadow::try_aliased_overlap((page * PAGE) as u64, ((page + 1) * PAGE) as u64);
     crate::nmt_pages::faulted(kinds, aliased, many);
 }
 
 /// mac (`MACBOX_NMT_PAGES`'s line): pages guarded now and pages held by a
-/// tracker, if the guard lock is free (never waited for).
+/// tracker, if the guard locks are free (never waited for).
 pub(crate) fn guarded_now() -> crate::nmt_pages::Now {
-    let g = GUARDS.try_read().ok()?;
-    Some((g.protected.len(), g.holders.len()))
+    let map = MAP.try_read().ok()?;
+    let prot = PROT.try_read().ok()?;
+    Some((prot.protected.len(), map.holders.len()))
 }
 
 impl Tracked {
@@ -2123,20 +2564,21 @@ impl Tracked {
         let (opening, to_open_vp, alias_pages) = {
             #[cfg(feature = "diagnostics")]
             let waited = Timed(std::time::Instant::now(), crate::copystat::C::GuardWaitUs);
-            let mut g = guards();
+            let map = map_read();
+            let mut prot = prot_write(&map);
             #[cfg(feature = "diagnostics")]
             drop(waited);
             if crate::nmt_pages::views() {
-                let (rest, kept) = self.split_many_views(&g, &whole);
+                let (rest, kept) = self.split_many_views(&map, &whole);
                 whole = rest;
                 crate::nmt_pages::add(crate::nmt_pages::C::KeptViews, kept);
             }
             let (opening, to_open_vp) =
-                if hot_k.is_some() { keep_open(&mut g, &mut whole, &hot) } else { (Vec::new(), Vec::new()) };
+                if hot_k.is_some() { keep_open(&map, &mut prot, &mut whole, &hot) } else { (Vec::new(), Vec::new()) };
             let mut alias_pages: Vec<usize> = whole
                 .iter()
-                .flat_map(|p| g.alias_of.get(p).into_iter().flatten().copied())
-                .filter(|a| !g.protected.contains(a))
+                .flat_map(|p| map.alias_of.get(p).into_iter().flatten().copied())
+                .filter(|a| !prot.protected.contains(a))
                 .collect();
             alias_pages.sort_unstable();
             alias_pages.dedup();
@@ -2150,9 +2592,20 @@ impl Tracked {
             open_pages_by_stripe(&to_open_vp, false, false);
         }
         if !opening.is_empty() {
-            let mut g = guards();
-            for p in opening {
-                mark_changed(&mut g, p, p + 1, false);
+            #[cfg(not(feature = "diagnostics"))]
+            {
+                let map = map_read();
+                for p in opening {
+                    mark_changed_read(&map, p, p + 1, false);
+                }
+            }
+            #[cfg(feature = "diagnostics")]
+            {
+                let map = map_read();
+                let mut prot = prot_write(&map);
+                for p in opening {
+                    mark_changed(&map, &mut prot, p, p + 1, false);
+                }
             }
         }
         let mut alias_unmapped = Vec::new();
@@ -2260,15 +2713,15 @@ impl Tracked {
             }
             asked.push((from, to, pages, whole_opt));
         }
-        // Check `MACBOX_NMT_PAGES=views` under a single shared `GUARDS` hold
+        // Check `MACBOX_NMT_PAGES=views` under a single shared `MAP` hold
         // only when at least one page actually exceeds `MANY_VIEWS`.
         if crate::nmt_pages::views() && any_whole && MANY_VIEW_PAGES.load(Ordering::Acquire) > 0 {
-            let g = guards_read();
+            let map = map_read();
             let mut kept_total = 0u64;
             for (req_idx, (_, _, pages, whole_opt)) in asked.iter_mut().enumerate() {
                 let slice: &[usize] = whole_opt.as_deref().unwrap_or(pages.as_slice());
                 if !slice.is_empty() {
-                    let (rest, kept) = reqs[req_idx].0.split_many_views(&g, slice);
+                    let (rest, kept) = reqs[req_idx].0.split_many_views(&map, slice);
                     if kept > 0 {
                         *whole_opt = Some(rest);
                         kept_total += kept;
@@ -2373,7 +2826,7 @@ impl Tracked {
 
             let use_locks = crate::nmt_copies::locks();
             let vetted = vetted_pages();
-            // Chunk the shared `GUARDS.read()` pass so waiting write faults never
+            // Chunk the shared `MAP.read() + PROT.read()` pass so waiting write faults never
             // stall behind a multi-thousand-page scan + `clear_taken`, and walk
             // contiguous runs via `BTreeSet`/`BTreeMap::range` instead of per-page
             // root-to-leaf descents.
@@ -2391,12 +2844,14 @@ impl Tracked {
                     let mut saw_opened = false;
                     for chunk in all_pages.chunks(READ_CHUNK) {
                         read_taken.clear();
-                        let g = guards_read();
-                        let busy = |p: &usize| g.busy.iter().any(|&(a, b)| (a..b).contains(p));
+                        let map = map_read();
+                        let prot = prot_read(&map);
+                        let busy_guard = busy_read_if_any();
+                        let busy = |p: &usize| busy_contains(&busy_guard, *p);
                         let check_open = hot_k.is_some() && OPEN_PAGES.load(Ordering::Relaxed) > 0;
-                        let has_open = !g.open.is_empty();
+                        let has_open = !prot.open.is_empty();
                         let stays_open = |p: &usize| {
-                            check_open && g.open.get(p).is_some_and(|t| t.load(Ordering::Relaxed) + 1 < RECHECK)
+                            check_open && prot.open.get(p).is_some_and(|t| t.load(Ordering::Relaxed) + 1 < RECHECK)
                         };
                         if !has_pending_opens() {
                             let mut i = 0;
@@ -2407,9 +2862,9 @@ impl Tracked {
                                 }
                                 let r0 = chunk[i];
                                 let r1 = chunk[j - 1] + 1;
-                                let mut prot_it = g.protected.range(r0..r1).copied().peekable();
-                                let mut alias_it = g.alias_of.range(r0..r1).peekable();
-                                let mut open_it = check_open.then(|| g.open.range(r0..r1).peekable());
+                                let mut prot_it = prot.protected.range(r0..r1).copied().peekable();
+                                let mut alias_it = map.alias_of.range(r0..r1).peekable();
+                                let mut open_it = check_open.then(|| prot.open.range(r0..r1).peekable());
                                 for p in r0..r1 {
                                     while prot_it.peek().is_some_and(|&q| q < p) {
                                         prot_it.next();
@@ -2437,18 +2892,18 @@ impl Tracked {
                                         }
                                         any_recheck = true;
                                         need_guard.push(p);
-                                        if !is_guarded && !(vetted && g.vetted.contains_key(&p)) {
+                                        if !is_guarded && !(vetted && prot.vetted.contains_key(&p)) {
                                             unknown.push(p);
                                         }
                                         if let Some(others) = aliases {
                                             for &a in others {
-                                                if !(g.protected.contains(&a) && unix_page_still_guarded(a))
+                                                if !(prot.protected.contains(&a) && unix_page_still_guarded(a))
                                                     && !stays_open(&a)
                                                 {
-                                                    if !(vetted && g.vetted.contains_key(&a)) {
+                                                    if !(vetted && prot.vetted.contains_key(&a)) {
                                                         unknown.push(a);
                                                     }
-                                                    if (!has_open || !g.open.contains_key(&a)) && !busy(&a) {
+                                                    if (!has_open || !prot.open.contains_key(&a)) && !busy(&a) {
                                                         pre_alias_pages.push(a);
                                                     }
                                                 }
@@ -2458,15 +2913,15 @@ impl Tracked {
                                         if let Some(others) = aliases {
                                             let mut all_ok = true;
                                             for &a in others {
-                                                let a_guarded = g.protected.contains(&a) && unix_page_still_guarded(a);
+                                                let a_guarded = prot.protected.contains(&a) && unix_page_still_guarded(a);
                                                 let a_busy = busy(&a);
                                                 if !a_guarded || a_busy {
                                                     all_ok = false;
                                                     if !a_guarded && !stays_open(&a) {
-                                                        if !(vetted && g.vetted.contains_key(&a)) {
+                                                        if !(vetted && prot.vetted.contains_key(&a)) {
                                                             unknown.push(a);
                                                         }
-                                                        if (!has_open || !g.open.contains_key(&a)) && !a_busy {
+                                                        if (!has_open || !prot.open.contains_key(&a)) && !a_busy {
                                                             pre_alias_pages.push(a);
                                                         }
                                                     }
@@ -2482,18 +2937,18 @@ impl Tracked {
                                         }
                                     } else {
                                         need_guard.push(p);
-                                        if !is_guarded && !(vetted && g.vetted.contains_key(&p)) {
+                                        if !is_guarded && !(vetted && prot.vetted.contains_key(&p)) {
                                             unknown.push(p);
                                         }
                                         if let Some(others) = aliases {
                                             for &a in others {
-                                                if !(g.protected.contains(&a) && unix_page_still_guarded(a))
+                                                if !(prot.protected.contains(&a) && unix_page_still_guarded(a))
                                                     && !stays_open(&a)
                                                 {
-                                                    if !(vetted && g.vetted.contains_key(&a)) {
+                                                    if !(vetted && prot.vetted.contains_key(&a)) {
                                                         unknown.push(a);
                                                     }
-                                                    if (!has_open || !g.open.contains_key(&a)) && !busy(&a) {
+                                                    if (!has_open || !prot.open.contains_key(&a)) && !busy(&a) {
                                                         pre_alias_pages.push(a);
                                                     }
                                                 }
@@ -2512,15 +2967,15 @@ impl Tracked {
                             any_recheck |= check_open;
                             let chunk_need_start = need_guard.len();
                             need_guard.extend_from_slice(chunk);
-                            let guarded = |p: &usize| g.protected.contains(p) && unix_page_still_guarded(*p);
+                            let guarded = |p: &usize| prot.protected.contains(p) && unix_page_still_guarded(*p);
                             let need_ask =
-                                |p: &usize| !guarded(p) && !stays_open(p) && !(vetted && g.vetted.contains_key(p));
+                                |p: &usize| !guarded(p) && !stays_open(p) && !(vetted && prot.vetted.contains_key(p));
                             for &p in &need_guard[chunk_need_start..] {
                                 if !stays_open(&p) {
                                     if need_ask(&p) {
                                         unknown.push(p);
                                     }
-                                    if let Some(others) = g.alias_of.get(&p) {
+                                    if let Some(others) = map.alias_of.get(&p) {
                                         for &a in others {
                                             if need_ask(&a) {
                                                 unknown.push(a);
@@ -2530,10 +2985,13 @@ impl Tracked {
                                 }
                             }
                         }
-                        drop(g);
+                        drop(busy_guard);
+                        drop(prot);
+                        drop(map);
                         if !read_taken.is_empty() && unix_faults_pending() {
                             // A lock-free Unix SIGSEGV fault raced during `clear_taken`; drain and re-mark it dirty.
-                            let _ = guards();
+                            let map = map_read();
+                            let _ = prot_write(&map);
                         }
                     }
                     if let Some(t0) = t_rd {
@@ -2590,13 +3048,14 @@ impl Tracked {
                     pre_alias_pages.dedup();
                     (Vec::new(), Vec::new(), std::mem::take(&mut pre_alias_pages))
                 } else {
-                    let mut g = guards();
+                    let map = map_read();
+                    let mut prot = prot_write(&map);
                     let (opening, to_open_vp) =
-                        if hot_k.is_some() { keep_open(&mut g, &mut need_write, &all_hot) } else { (Vec::new(), Vec::new()) };
+                        if hot_k.is_some() { keep_open(&map, &mut prot, &mut need_write, &all_hot) } else { (Vec::new(), Vec::new()) };
                     let mut alias_pages: Vec<usize> = need_write
                         .iter()
-                        .flat_map(|p| g.alias_of.get(p).into_iter().flatten().copied())
-                        .filter(|a| !g.protected.contains(a))
+                        .flat_map(|p| map.alias_of.get(p).into_iter().flatten().copied())
+                        .filter(|a| !prot.protected.contains(a))
                         .collect();
                     alias_pages.sort_unstable();
                     alias_pages.dedup();
@@ -2606,9 +3065,20 @@ impl Tracked {
                     open_pages_by_stripe(&to_open_vp, false, false);
                 }
                 if !opening.is_empty() {
-                    let mut g = guards();
-                    for p in opening {
-                        mark_changed(&mut g, p, p + 1, false);
+                    #[cfg(not(feature = "diagnostics"))]
+                    {
+                        let map = map_read();
+                        for p in opening {
+                            mark_changed_read(&map, p, p + 1, false);
+                        }
+                    }
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        let map = map_read();
+                        let mut prot = prot_write(&map);
+                        for p in opening {
+                            mark_changed(&map, &mut prot, p, p + 1, false);
+                        }
                     }
                 }
                 let mut alias_unmapped = Vec::new();
@@ -2617,21 +3087,23 @@ impl Tracked {
                     alias_unmapped.sort_unstable();
                     // Pages that were already guarded (only queued because their
                     // alias was unguarded) can now clear under a single shared
-                    // `GUARDS.read()` without locking `PAGE_LOCKS`.
+                    // `MAP.read() + PROT.read()` without locking `PAGE_LOCKS`.
                     let ard_src = if fast_split { &alias_only_guarded } else { &need_write };
                     if use_locks && !ard_src.is_empty() && !has_pending_opens() {
                         let mut ready = Vec::new();
                         let mut rest = Vec::new();
                         {
-                            let g = guards_read();
-                            let busy = |p: &usize| g.busy.iter().any(|&(a, b)| (a..b).contains(p));
+                            let map = map_read();
+                            let prot = prot_read(&map);
+                            let busy_guard = busy_read_if_any();
+                            let busy = |p: &usize| busy_contains(&busy_guard, *p);
                             for &p in ard_src {
-                                if g.protected.contains(&p)
+                                if prot.protected.contains(&p)
                                     && unix_page_still_guarded(p)
                                     && !busy(&p)
-                                    && g.alias_of.get(&p).is_none_or(|o| {
+                                    && map.alias_of.get(&p).is_none_or(|o| {
                                         o.iter().all(|a| {
-                                            ((g.protected.contains(a) && unix_page_still_guarded(*a))
+                                            ((prot.protected.contains(a) && unix_page_still_guarded(*a))
                                                 || alias_unmapped.binary_search(a).is_ok())
                                                 && !busy(a)
                                         })
@@ -2649,7 +3121,8 @@ impl Tracked {
                             }
                         }
                         if !ready.is_empty() && unix_faults_pending() {
-                            let _ = guards();
+                            let map = map_read();
+                            let _ = prot_write(&map);
                         }
                         if crate::nmt_copies::counting() && !ready.is_empty() {
                             count_aliased(&ready);
@@ -2768,11 +3241,11 @@ impl Tracked {
     ///
     /// Ours: not a page shaders may write (armed), as in
     /// [`Tracked::keep_zero_copy_open`].
-    fn split_many_views(&self, g: &Guards, whole: &[usize]) -> (Vec<usize>, u64) {
+    fn split_many_views(&self, map: &MapState, whole: &[usize]) -> (Vec<usize>, u64) {
         if MANY_VIEW_PAGES.load(Ordering::Acquire) == 0 {
             return (whole.to_vec(), 0);
         }
-        let many = |p: &usize| g.alias_of.get(p).is_some_and(|o| o.len() > crate::nmt_pages::MANY_VIEWS);
+        let many = |p: &usize| map.alias_of.get(p).is_some_and(|o| o.len() > crate::nmt_pages::MANY_VIEWS);
         if !whole.iter().any(many) {
             return (whole.to_vec(), 0);
         }
@@ -2815,13 +3288,15 @@ impl Tracked {
         }
         let vetted = vetted_pages();
         let mut unknown: Vec<usize> = {
-            let g = guards_read();
+            let map = map_read();
+            let prot = prot_read(&map);
+            let busy_guard = busy_read_if_any();
             // From staged-copy (`MACBOX_NMT_PAGES=views`): pages shown at
             // many addresses stay changed, unguarded.
             let whole_owned;
             let kept;
             let whole = if crate::nmt_pages::views() && MANY_VIEW_PAGES.load(Ordering::Acquire) > 0 {
-                let (rest, many) = self.split_many_views(&g, whole);
+                let (rest, many) = self.split_many_views(&map, whole);
                 kept = many;
                 whole_owned = rest;
                 &whole_owned[..]
@@ -2829,22 +3304,22 @@ impl Tracked {
                 kept = 0;
                 whole
             };
-            let guarded = |p: &usize| g.protected.contains(p) && unix_page_still_guarded(*p);
-            let busy = |p: &usize| g.busy.iter().any(|&(a, b)| (a..b).contains(p));
+            let guarded = |p: &usize| prot.protected.contains(p) && unix_page_still_guarded(*p);
+            let busy = |p: &usize| busy_contains(&busy_guard, *p);
             let stays_open = |p: &usize| {
-                hot_on && g.open.get(p).is_some_and(|t| t.load(Ordering::Relaxed) + 1 < RECHECK)
+                hot_on && prot.open.get(p).is_some_and(|t| t.load(Ordering::Relaxed) + 1 < RECHECK)
             };
             let all = !has_pending_opens()
                 && whole.iter().all(|p| {
                     stays_open(p)
                         || (guarded(p)
                             && !busy(p)
-                            && g.alias_of.get(p).is_none_or(|o| o.iter().all(|a| guarded(a) && !busy(a))))
+                            && map.alias_of.get(p).is_none_or(|o| o.iter().all(|a| guarded(a) && !busy(a))))
                 });
             if all {
                 let mut changed = self.changed.0.lock().unwrap_or_else(|e| e.into_inner());
                 for &page in whole {
-                    if let Some(takes) = hot_on.then(|| g.open.get(&page)).flatten() {
+                    if let Some(takes) = hot_on.then(|| prot.open.get(&page)).flatten() {
                         takes.fetch_add(1, Ordering::Relaxed);
                         OPEN_COUNTS[2].fetch_add(1, Ordering::Relaxed);
                     } else {
@@ -2854,20 +3329,23 @@ impl Tracked {
                 }
                 set_dirty(self.changed.2, !changed.is_empty());
                 drop(changed);
-                drop(g);
+                drop(busy_guard);
+                drop(prot);
+                drop(map);
                 if unix_faults_pending() {
-                    let _ = guards();
+                    let map = map_read();
+                    let _ = prot_write(&map);
                 }
                 add(C::ReadTakes, 1);
                 crate::nmt_pages::add(crate::nmt_pages::C::KeptViews, kept);
                 return Ok(());
             }
-            let unknown = |p: &usize| !guarded(p) && !stays_open(p) && !(vetted && g.vetted.contains_key(p));
+            let unknown = |p: &usize| !guarded(p) && !stays_open(p) && !(vetted && prot.vetted.contains_key(p));
             whole
                 .iter()
                 .copied()
                 .filter(|p| !stays_open(p))
-                .flat_map(|p| std::iter::once(p).chain(g.alias_of.get(&p).into_iter().flatten().copied()))
+                .flat_map(|p| std::iter::once(p).chain(map.alias_of.get(&p).into_iter().flatten().copied()))
                 .filter(unknown)
                 .collect()
         };
@@ -2897,12 +3375,13 @@ impl Tracked {
         sorted.sort_unstable();
         sorted.dedup();
         let (target, alias_pages) = {
-            let g = guards_read();
-            let target: Vec<usize> = sorted.into_iter().filter(|p| !g.open.contains_key(p)).collect();
+            let map = map_read();
+            let prot = prot_read(&map);
+            let target: Vec<usize> = sorted.into_iter().filter(|p| !prot.open.contains_key(p)).collect();
             let mut alias_pages: Vec<usize> = target
                 .iter()
-                .flat_map(|p| g.alias_of.get(p).into_iter().flatten().copied())
-                .filter(|a| !g.protected.contains(a))
+                .flat_map(|p| map.alias_of.get(p).into_iter().flatten().copied())
+                .filter(|a| !prot.protected.contains(a))
                 .collect();
             alias_pages.sort_unstable();
             alias_pages.dedup();
@@ -2976,18 +3455,19 @@ impl Tracked {
         let (from, to) = (from.max(self.start), to.min(self.end));
         // mac: pages shaders may write are guarded again (`MACBOX_HOT_OPEN`).
         if from < to && OPEN_PAGES.load(Ordering::Relaxed) > 0 {
-            let mut g = guards();
+            let map = map_read();
+            let mut prot = prot_write(&map);
             let (p0, p1) = (from / PAGE, to.div_ceil(PAGE));
-            let mut open: Vec<usize> = g.open.range(p0..p1).map(|(&p, _)| p).collect();
-            for (_, others) in g.alias_of.range(p0..p1) {
+            let mut open: Vec<usize> = prot.open.range(p0..p1).map(|(&p, _)| p).collect();
+            for (_, others) in map.alias_of.range(p0..p1) {
                 for &a in others {
-                    if g.open.contains_key(&a) {
+                    if prot.open.contains_key(&a) {
                         open.push(a);
                     }
                 }
             }
             for page in open {
-                close(&mut g, page);
+                close(&map, &mut prot, page);
             }
         }
         if from < to {
@@ -3125,7 +3605,8 @@ fn protect_ro_runs(to_guard: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<usi
 /// concurrent `take_guarded` can never observe a still-writable page as guarded.
 /// Returns `(already_guarded, to_guard)`.
 fn plan_stripe_protect(
-    g: &Guards,
+    map: &MapState,
+    prot: &ProtState,
     spages: &[usize],
     asked: &[(usize, Option<usize>)],
     check_aliases: bool,
@@ -3133,16 +3614,17 @@ fn plan_stripe_protect(
     allowed: &mut RuntimeRegions,
 ) -> (Vec<usize>, Vec<(usize, usize)>) {
     let vetted = vetted_pages();
+    let busy_guard = busy_read_if_any();
     let mut eligible = Vec::with_capacity(spages.len());
     for &p in spages {
-        if !g.is_watched(p) || g.busy.iter().any(|&(a, b)| (a..b).contains(&p)) {
+        if !map.is_watched(p) || busy_contains(&busy_guard, p) {
             continue;
         }
         if check_aliases
-            && g.alias_of.get(&p).is_some_and(|o| {
+            && map.alias_of.get(&p).is_some_and(|o| {
                 o.iter().any(|a| {
-                    (!g.protected.contains(a) && alias_unmapped.binary_search(a).is_err())
-                        || g.busy.iter().any(|&(x, y)| (x..y).contains(a))
+                    (!prot.protected.contains(a) && alias_unmapped.binary_search(a).is_err())
+                        || busy_contains(&busy_guard, *a)
                 })
             })
         {
@@ -3150,6 +3632,7 @@ fn plan_stripe_protect(
         }
         eligible.push(p);
     }
+    drop(busy_guard);
     let mut run_ends = vec![0; eligible.len()];
     for i in (0..eligible.len()).rev() {
         run_ends[i] = match eligible.get(i + 1) {
@@ -3160,11 +3643,11 @@ fn plan_stripe_protect(
     let mut already = Vec::new();
     let mut to_guard = Vec::new();
     for (p, run_end) in eligible.into_iter().zip(run_ends) {
-        if g.protected.contains(&p) {
+        if prot.protected.contains(&p) {
             already.push(p);
             continue;
         }
-        let region_end = if vetted && let Some(&end) = g.vetted.get(&p) {
+        let region_end = if vetted && let Some(&end) = prot.vetted.get(&p) {
             TIMES[4].fetch_add(1, Ordering::Relaxed);
             Some(end)
         } else if let Ok(i) = asked.binary_search_by_key(&p, |&(q, _)| q) {
@@ -3179,7 +3662,7 @@ fn plan_stripe_protect(
     (already, to_guard)
 }
 
-/// Guards sorted, deduped `pages` outside `GUARDS` (one `PAGE_LOCKS[s]` at a
+/// Guards sorted, deduped `pages` outside `MAP`/`PROT` (one `PAGE_LOCKS[s]` at a
 /// time). Returns sorted guarded/unmapped pages and appends unmapped pages to
 /// `unmapped_pages`.
 fn protect_pages_by_stripe(
@@ -3195,10 +3678,10 @@ fn protect_pages_by_stripe(
     let mut taken = Vec::with_capacity(pages.len());
     for (stripe, spages) in group_by_stripe(pages) {
         let _pl = page_lock(stripe);
-        let _ps = ProtectingStripe::enter(stripe);
         let (already, to_guard) = {
-            let g = if has_pending_opens() { Look::Sole(guards()) } else { guards_read() };
-            plan_stripe_protect(&g, &spages, asked, false, &[], &mut allowed)
+            let map = map_read();
+            let prot = prot_read_or_drain(&map);
+            plan_stripe_protect(&map, &prot, &spages, asked, false, &[], &mut allowed)
         };
         if to_guard.is_empty() {
             taken.extend(already);
@@ -3208,18 +3691,19 @@ fn protect_pages_by_stripe(
         let (succeeded, unmapped_local) = protect_ro_runs(&to_guard);
         let mut guarded_local = Vec::with_capacity(succeeded.len());
         if !succeeded.is_empty() {
-            let mut g = guards();
+            let map = map_read();
+            let mut prot = prot_write(&map);
             let opened_raced = OPENED_SEQ.load(Ordering::Acquire) != seq;
             for &(p, end) in &succeeded {
                 if crate::metal::unix_watch_is_guarded(p).unwrap_or(!opened_raced || read_only(p * PAGE)) {
-                    g.protected.insert(p);
+                    prot.insert_protected(p);
                     if vetted {
-                        g.vetted.insert(p, end);
+                        prot.vetted.insert(p, end);
                     }
                     guarded_local.push(p);
                 }
             }
-            drain_unix_faults(&mut g);
+            drain_unix_faults(&map, &mut prot);
         }
         taken.extend(already);
         taken.extend(guarded_local);
@@ -3230,10 +3714,10 @@ fn protect_pages_by_stripe(
     taken
 }
 
-/// Guards sorted, deduped `pages` per stripe completely outside `GUARDS` while
-/// holding only `PAGE_LOCKS[s]`, then publishes newly-guarded pages and
-/// re-verifies alias/busy invariants under a microsecond `GUARDS.write()` hold
-/// and calls `on_taken` with each stripe's sorted taken pages to clear them
+/// Guards sorted, deduped `pages` per stripe completely outside `MAP`/`PROT`
+/// while holding only `PAGE_LOCKS[s]`, then publishes newly-guarded pages and
+/// re-verifies alias/busy invariants under a microsecond `MAP.read() + PROT.write()`
+/// hold and calls `on_taken` with each stripe's sorted taken pages to clear them
 /// from trackers' `changed` sets.
 fn protect_and_clear_by_stripe(
     pages: &[usize],
@@ -3251,17 +3735,19 @@ fn protect_and_clear_by_stripe(
     let mut all_taken = Vec::with_capacity(pages.len());
     for (stripe, spages) in group_by_stripe(pages) {
         let _pl = page_lock(stripe);
-        let _ps = ProtectingStripe::enter(stripe);
         let (already, to_guard) = {
-            let g = if has_pending_opens() { Look::Sole(guards()) } else { guards_read() };
-            let (already, to_guard) = plan_stripe_protect(&g, &spages, asked, true, alias_unmapped, &mut allowed);
+            let map = map_read();
+            let prot = prot_read_or_drain(&map);
+            let (already, to_guard) = plan_stripe_protect(&map, &prot, &spages, asked, true, alias_unmapped, &mut allowed);
             if to_guard.is_empty() {
                 if !already.is_empty() {
                     on_taken(&already);
                 }
-                drop(g);
+                drop(prot);
+                drop(map);
                 if !already.is_empty() && unix_faults_pending() {
-                    let _ = guards();
+                    let map = map_read();
+                    let _ = prot_write(&map);
                 }
                 all_taken.extend(already);
                 continue;
@@ -3274,49 +3760,55 @@ fn protect_and_clear_by_stripe(
             Vec::with_capacity(already.len() + succeeded.len() + unmapped_local.len());
         stripe_taken.extend(already);
         stripe_taken.extend(unmapped_local.iter().copied());
-        let filter_and_clear = |g: &Guards, stripe_taken: &mut Vec<usize>, on_taken: &mut dyn FnMut(&[usize])| {
+        let filter_and_clear = |map: &MapState, prot: &ProtState, stripe_taken: &mut Vec<usize>, on_taken: &mut dyn FnMut(&[usize])| {
             stripe_taken.sort_unstable();
-            // Re-verify protection, aliases, and busy ranges under `g` so an
-            // alias opened on another stripe or an `open_under_lock` during
-            // `VirtualProtect` leaves the page dirty.
+            let busy_guard = busy_read_if_any();
+            // Re-verify protection, aliases, and busy ranges under `MAP`/`PROT`
+            // so an alias opened on another stripe or an `open_under_lock`
+            // during `VirtualProtect` leaves the page dirty.
             stripe_taken.retain(|&p| {
-                ((g.protected.contains(&p) && unix_page_still_guarded(p)) || unmapped_local.binary_search(&p).is_ok())
-                    && !g.busy.iter().any(|&(a, b)| (a..b).contains(&p))
-                    && g.alias_of.get(&p).is_none_or(|o| {
+                ((prot.protected.contains(&p) && unix_page_still_guarded(p)) || unmapped_local.binary_search(&p).is_ok())
+                    && !busy_contains(&busy_guard, p)
+                    && map.alias_of.get(&p).is_none_or(|o| {
                         o.iter().all(|a| {
-                            ((g.protected.contains(a) && unix_page_still_guarded(*a))
+                            ((prot.protected.contains(a) && unix_page_still_guarded(*a))
                                 || alias_unmapped.binary_search(a).is_ok())
-                                && !g.busy.iter().any(|&(x, y)| (x..y).contains(a))
+                                && !busy_contains(&busy_guard, *a)
                         })
                     })
             });
+            drop(busy_guard);
             if !stripe_taken.is_empty() {
                 on_taken(stripe_taken);
             }
         };
         if !succeeded.is_empty() {
-            // Publish newly guarded pages and run `on_taken` in one `GUARDS` hold.
-            let mut g = guards();
+            // Publish newly guarded pages and run `on_taken` in one `MAP.read() + PROT.write()` hold.
+            let map = map_read();
+            let mut prot = prot_write(&map);
             let opened_raced = OPENED_SEQ.load(Ordering::Acquire) != seq;
             for &(p, end) in &succeeded {
                 if crate::metal::unix_watch_is_guarded(p).unwrap_or(!opened_raced || read_only(p * PAGE)) {
-                    g.protected.insert(p);
+                    prot.insert_protected(p);
                     if vetted {
-                        g.vetted.insert(p, end);
+                        prot.vetted.insert(p, end);
                     }
                     stripe_taken.push(p);
                 }
             }
-            filter_and_clear(&g, &mut stripe_taken, &mut on_taken);
+            filter_and_clear(&map, &prot, &mut stripe_taken, &mut on_taken);
             // Re-drain after `on_taken` so any Unix SIGSEGV fault that raced during
-            // publish/clear immediately removes `p` from `g.protected` and re-marks it dirty.
-            drain_unix_faults(&mut g);
+            // publish/clear immediately removes `p` from `prot.protected` and re-marks it dirty.
+            drain_unix_faults(&map, &mut prot);
         } else if !stripe_taken.is_empty() {
-            let g = if has_pending_opens() { Look::Sole(guards()) } else { guards_read() };
-            filter_and_clear(&g, &mut stripe_taken, &mut on_taken);
-            drop(g);
+            let map = map_read();
+            let prot = prot_read_or_drain(&map);
+            filter_and_clear(&map, &prot, &mut stripe_taken, &mut on_taken);
+            drop(prot);
+            drop(map);
             if unix_faults_pending() {
-                let _ = guards();
+                let map = map_read();
+                let _ = prot_write(&map);
             }
         }
         if let Some(newly) = newly_out.as_deref_mut() {
@@ -3394,37 +3886,58 @@ impl RuntimeRegions {
     }
 }
 
-/// Marks `[first, last)` and all its aliased pages changed under `g` without
-/// executing `VirtualProtect`.
-fn mark_changed_with_aliases(g: &mut Guards, first: usize, last: usize, save: bool) {
-    let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
+/// Marks `[first, last)` and all its aliased pages changed under `map`/`prot`
+/// without executing `VirtualProtect`.
+fn mark_changed_with_aliases(map: &MapState, prot: &mut ProtState, first: usize, last: usize, save: bool) {
+    let others: Vec<usize> = map.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
     #[cfg(feature = "diagnostics")]
     {
-        let held = others.iter().filter(|p| g.holders.contains_key(p)).count();
+        let held = others.iter().filter(|p| map.holders.contains_key(p)).count();
         crate::copystat::add(crate::copystat::C::AliasMarks, held as u64);
     }
-    mark_changed(g, first, last, save);
+    mark_changed(map, prot, first, last, save);
     for page in others {
-        mark_changed(g, page, page + 1, save);
+        mark_changed(map, prot, page, page + 1, save);
     }
 }
 
-/// Marks `[first, last)` and its aliases changed under `g`, and appends any
-/// protected pages in `[first, last)` to `guarded_out` (leaving them in
-/// `g.protected` until opened via [`open_pages_by_stripe`] outside `GUARDS`).
-fn changed_collect_guarded(g: &mut Guards, first: usize, last: usize, save: bool, guarded_out: &mut Vec<usize>) {
-    mark_changed_with_aliases(g, first, last, save);
-    guarded_out.extend(g.protected.range(first..last).copied());
+/// Shared-`MAP` fast path (non-diagnostics): marks `[first, last)` and all its
+/// aliased pages changed using only `&MapState` (never touching `PROT`).
+#[cfg(not(feature = "diagnostics"))]
+fn mark_changed_with_aliases_read(map: &MapState, first: usize, last: usize, save: bool) {
+    mark_changed_read(map, first, last, save);
+    if !map.alias_of.is_empty() {
+        for (_, o) in map.alias_of.range(first..last) {
+            for &page in o {
+                mark_changed_read(map, page, page + 1, save);
+            }
+        }
+    }
+}
+
+/// Marks `[first, last)` and its aliases changed under `map`/`prot`, and appends
+/// any protected pages in `[first, last)` to `guarded_out` (leaving them in
+/// `prot.protected` until opened via [`open_pages_by_stripe`] outside `MAP`/`PROT`).
+fn changed_collect_guarded(
+    map: &MapState,
+    prot: &mut ProtState,
+    first: usize,
+    last: usize,
+    save: bool,
+    guarded_out: &mut Vec<usize>,
+) {
+    mark_changed_with_aliases(map, prot, first, last, save);
+    guarded_out.extend(prot.protected.range(first..last).copied());
 }
 
 /// Marks `[first, last)` changed in the trackers holding its pages,
 /// leaving their protection as it is. With `save`, before the write lands:
 /// trackers armed for a page they had taken keep its bytes.
-fn mark_changed(g: &mut Guards, first: usize, last: usize, save: bool) {
+fn mark_changed(map: &MapState, #[allow(unused_variables)] prot: &mut ProtState, first: usize, last: usize, save: bool) {
     // mac (E2c of flights): whether a tracker other than a buffer copy's
     // (a texture's staging) was marked ([`texture_marks`]).
     let mut texture = false;
-    for (&page, holders) in g.holders.range(first..last) {
+    for (&page, holders) in map.holders.range(first..last) {
         for c in holders {
             let first_write = {
                 let mut set = c.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -3441,10 +3954,34 @@ fn mark_changed(g: &mut Guards, first: usize, last: usize, save: bool) {
             }
         }
         #[cfg(feature = "diagnostics")]
-        g.written.insert(page);
+        prot.written.insert(page);
     }
     if texture {
         // After the dirty bits: a reader that sees this count sees them.
+        TEXTURE_MARKS.fetch_add(1, Ordering::Release);
+    }
+}
+
+#[cfg(not(feature = "diagnostics"))]
+fn mark_changed_read(map: &MapState, first: usize, last: usize, save: bool) {
+    let mut texture = false;
+    for (&page, holders) in map.holders.range(first..last) {
+        for c in holders {
+            let first_write = {
+                let mut set = c.0.lock().unwrap_or_else(|e| e.into_inner());
+                set_dirty(c.2, true);
+                set.insert(page)
+            };
+            if first_write {
+                crate::memory_kinds::marked(page * PAGE);
+            }
+            texture |= !c.3;
+            if first_write && save {
+                c.save(page);
+            }
+        }
+    }
+    if texture {
         TEXTURE_MARKS.fetch_add(1, Ordering::Release);
     }
 }
@@ -3469,12 +4006,13 @@ pub(crate) fn texture_marks() -> u64 {
 /// in it, and those written the frame before too.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn frame_done() {
-    let mut g = guards();
-    let written = std::mem::take(&mut g.written);
-    let again = written.intersection(&g.written_before).count();
+    let map = map_read();
+    let mut prot = prot_write(&map);
+    let written = std::mem::take(&mut prot.written);
+    let again = written.intersection(&prot.written_before).count();
     crate::copystat::add(crate::copystat::C::WrittenPages, written.len() as u64);
     crate::copystat::add(crate::copystat::C::WrittenAgain, again as u64);
-    g.written_before = written;
+    prot.written_before = written;
 }
 
 /// A write into title memory the guards do not see, under way: its pages
@@ -3489,15 +4027,43 @@ pub struct Writing {
 
 impl Drop for Writing {
     fn drop(&mut self) {
-        {
-            let mut g = guards();
-            if let Some(i) = g.busy.iter().position(|&r| r == (self.first, self.last)) {
-                g.busy.swap_remove(i);
-            }
-            let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Write);
-            mark_changed_with_aliases(&mut g, self.first, self.last, false);
+        if self.first >= self.last {
+            return;
         }
-        open_ranges_by_stripe(&[(self.first, self.last)], false, false);
+        // Fast path: if no 64 KiB page bucket in `[self.first, self.last)` holds
+        // any tracked, protected, or aliased page, skip `MAP`/`PROT` completely
+        // and just release `BUSY`.
+        if !range_may_be_watched(self.first, self.last, false) {
+            busy_remove(self.first, self.last);
+            return;
+        }
+        // Mark affected trackers dirty while `(self.first, self.last)` is STILL
+        // in `BUSY` so no concurrent `take` can see `!busy` before seeing the
+        // post-write dirty bits, then remove from `BUSY` outside `MAP`/`PROT`.
+        #[cfg(not(feature = "diagnostics"))]
+        let stripes = {
+            let map = map_read();
+            let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Write);
+            mark_changed_with_aliases_read(&map, self.first, self.last, false);
+            if range_may_be_protected(self.first, self.last, false) {
+                let prot = prot_read(&map);
+                needed_stripes_for_ranges(&prot, &[(self.first, self.last)], false)
+            } else {
+                Vec::new()
+            }
+        };
+        #[cfg(feature = "diagnostics")]
+        let stripes = {
+            let map = map_read();
+            let mut prot = prot_write(&map);
+            let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Write);
+            mark_changed_with_aliases(&map, &mut prot, self.first, self.last, false);
+            needed_stripes_for_ranges(&prot, &[(self.first, self.last)], false)
+        };
+        if !stripes.is_empty() {
+            open_ranges_in_stripes(&[(self.first, self.last)], &stripes, false, false);
+        }
+        busy_remove(self.first, self.last);
     }
 }
 
@@ -3510,15 +4076,40 @@ impl Drop for Writing {
 pub fn writing(at: usize, len: usize) -> Writing {
     // The length is the title's (`fread`'s size times count, saturated).
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
-    {
-        let mut g = guards();
-        g.busy.push((first, last));
-        let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Write);
-        mark_changed_with_aliases(&mut g, first, last, true);
+    if first >= last {
+        return Writing { first, last };
     }
-    // Barrier on every stripe overlapped by `[first, last)` so any in-flight
-    // `on_write` or `take` `VirtualProtect` completes before kernel I/O writes.
-    open_ranges_by_stripe(&[(first, last)], true, false);
+    // Publish `(first, last)` in `BUSY` (`SeqCst` via `BUSY_COUNT`) BEFORE
+    // checking `WATCHED_BUCKETS` / `STRIPE_IN_FLIGHT` or reading `prot.protected`.
+    busy_push(first, last);
+    if !range_may_be_watched(first, last, true) {
+        return Writing { first, last };
+    }
+    #[cfg(not(feature = "diagnostics"))]
+    let stripes = {
+        let map = map_read();
+        let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Write);
+        mark_changed_with_aliases_read(&map, first, last, true);
+        if range_may_be_protected(first, last, true) {
+            let prot = prot_read(&map);
+            needed_stripes_for_ranges(&prot, &[(first, last)], true)
+        } else {
+            Vec::new()
+        }
+    };
+    #[cfg(feature = "diagnostics")]
+    let stripes = {
+        let map = map_read();
+        let mut prot = prot_write(&map);
+        let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Write);
+        mark_changed_with_aliases(&map, &mut prot, first, last, true);
+        needed_stripes_for_ranges(&prot, &[(first, last)], true)
+    };
+    // Barrier only on overlapped stripes that hold protected pages or have an
+    // in-flight `VirtualProtect`, so unprotected streaming writes take zero stripe locks.
+    if !stripes.is_empty() {
+        open_ranges_in_stripes(&[(first, last)], &stripes, true, false);
+    }
     Writing { first, last }
 }
 
@@ -3527,23 +4118,22 @@ pub fn writing(at: usize, len: usize) -> Writing {
 /// guards do not see under way, left open (`MACBOX_HOT_OPEN`), the trackers
 /// holding it, the pages known to show the same memory.
 pub(crate) fn page_state(page: usize) -> (bool, bool, bool, usize, usize) {
-    let g = guards_read();
+    let map = map_read();
+    let prot = prot_read(&map);
     (
-        g.protected.contains(&page),
-        g.busy.iter().any(|&(a, b)| (a..b).contains(&page)),
-        g.open.contains_key(&page),
-        g.holders.get(&page).map_or(0, Vec::len),
-        g.alias_of.get(&page).map_or(0, Vec::len),
+        prot.protected.contains(&page),
+        busy_contains(&busy_read_if_any(), page),
+        prot.open.contains_key(&page),
+        map.holders.get(&page).map_or(0, Vec::len),
+        map.alias_of.get(&page).map_or(0, Vec::len),
     )
 }
 
 /// Batched notification that external writes (e.g., DirectStorage writing
 /// physical pages through its own views) modified the 64 KiB pages at
-/// `addresses`: merges into contiguous page runs, fast-skips under `GUARDS.read()`
-/// when untouched, and marks all trackers and aliases changed in one
-/// `GUARDS.write()` hold without opening `PAGE_READONLY` guards (the write
-/// already completed through a separate view and did not touch the title's
-/// page protection, so subsequent `take_many` hits its lock-free read path).
+/// `addresses`: merges into contiguous page runs, fast-skips against
+/// `WATCHED_BUCKETS`, and marks all trackers and aliases changed under shared
+/// `MAP.read()` alone (never touching `PROT` or opening `PAGE_READONLY` guards).
 pub fn title_memory_written_pages(addresses: &[usize]) {
     if addresses.is_empty() {
         return;
@@ -3558,22 +4148,38 @@ pub fn title_memory_written_pages(addresses: &[usize]) {
             _ => runs.push((p, p + 1)),
         }
     }
-    let touches = |g: &Guards| {
+    runs.retain(|&(first, last)| range_may_be_watched(first, last, false));
+    if runs.is_empty() {
+        return;
+    }
+    let touches = |map: &MapState| {
         runs.iter().any(|&(first, last)| {
-            g.holders.range(first..last).next().is_some()
-                || g.alias_of.range(first..last).next().is_some()
+            map.holders.range(first..last).next().is_some()
+                || (!map.alias_of.is_empty() && map.alias_of.range(first..last).next().is_some())
         })
     };
-    if crate::nmt_copies::locks() && !touches(&guards_read()) {
-        return;
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let map = map_read();
+        if !touches(&map) {
+            return;
+        }
+        let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Write);
+        for &(first, last) in &runs {
+            mark_changed_with_aliases_read(&map, first, last, false);
+        }
     }
-    let mut g = guards();
-    if !touches(&g) {
-        return;
-    }
-    let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Write);
-    for &(first, last) in &runs {
-        mark_changed_with_aliases(&mut g, first, last, false);
+    #[cfg(feature = "diagnostics")]
+    {
+        let map = map_read();
+        if !touches(&map) {
+            return;
+        }
+        let mut prot = prot_write(&map);
+        let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Write);
+        for &(first, last) in &runs {
+            mark_changed_with_aliases(&map, &mut prot, first, last, false);
+        }
     }
 }
 
@@ -3586,72 +4192,110 @@ pub fn title_memory_remapped(at: usize, len: usize) {
     // First (before the guard lock): a texture copy-back landing there now
     // is let finish, and none pending lands after (`crate::texback`).
     crate::texback::remapped(at, len);
-    let touches = |g: &Guards| {
-        g.protected.range(first..last).next().is_some()
-            || g.holders.range(first..last).next().is_some()
-            || g.alias_of.range(first..last).next().is_some()
-            || g.vetted.range(first..last).next().is_some()
-            || (OPEN_PAGES.load(Ordering::Relaxed) > 0 && g.open.range(first..last).next().is_some())
+    let touches = |map: &MapState, prot: &ProtState| {
+        prot.protected.range(first..last).next().is_some()
+            || map.holders.range(first..last).next().is_some()
+            || map.alias_of.range(first..last).next().is_some()
+            || prot.vetted.range(first..last).next().is_some()
+            || (OPEN_PAGES.load(Ordering::Relaxed) > 0 && prot.open.range(first..last).next().is_some())
     };
-    if crate::nmt_copies::locks() && !touches(&guards_read()) {
-        return;
+    if crate::nmt_copies::locks() {
+        let map = map_read();
+        let has_aliases = !map.alias_of.is_empty() && map.alias_of.range(first..last).next().is_some();
+        if !has_aliases {
+            let prot = prot_read(&map);
+            let open_any = OPEN_PAGES.load(Ordering::Relaxed) > 0;
+            let needs_prot_write = prot.protected.range(first..last).next().is_some()
+                || (!prot.vetted.is_empty() && prot.vetted.range(first..last).next().is_some())
+                || (open_any && prot.open.range(first..last).next().is_some());
+            if !needs_prot_write {
+                if map.holders.range(first..last).next().is_none() {
+                    let stripes = needed_stripes_for_ranges(&prot, &[(first, last)], true);
+                    drop(prot);
+                    drop(map);
+                    if !stripes.is_empty() {
+                        open_ranges_in_stripes(&[(first, last)], &stripes, false, true);
+                    }
+                    return;
+                }
+                #[cfg(not(feature = "diagnostics"))]
+                {
+                    let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Remap);
+                    mark_changed_read(&map, first, last, false);
+                    let stripes = needed_stripes_for_ranges(&prot, &[(first, last)], true);
+                    drop(prot);
+                    drop(map);
+                    if !stripes.is_empty() {
+                        open_ranges_in_stripes(&[(first, last)], &stripes, false, true);
+                    }
+                    return;
+                }
+            }
+            // Non-aliased remap needing `PROT` updates: keep `MAP.read()` held
+            // (so no concurrent `MAP.write()` can introduce aliases) and upgrade
+            // only `PROT` to exclusive, avoiding `MAP.write()` stalls on
+            // concurrent DirectStorage readers.
+            drop(prot);
+            let mut prot = prot_write(&map);
+            let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Remap);
+            mark_changed(&map, &mut prot, first, last, false);
+            if OPEN_PAGES.load(Ordering::Relaxed) > 0 {
+                let open: Vec<usize> = prot.open.range(first..last).map(|(&p, _)| p).collect();
+                for page in open {
+                    close(&map, &mut prot, page);
+                }
+            }
+            let gone: Vec<usize> = prot.vetted.range(first..last).map(|(&p, _)| p).collect();
+            for page in gone {
+                prot.vetted.remove(&page);
+            }
+            let stripes = needed_stripes_for_ranges(&prot, &[(first, last)], true);
+            drop(prot);
+            drop(map);
+            if !stripes.is_empty() {
+                open_ranges_in_stripes(&[(first, last)], &stripes, false, true);
+            }
+            return;
+        }
     }
-    let (need_open_mask, orphan_free) = {
-        let mut g = guards();
-        if !touches(&g) {
+    let (stripes, orphan_free) = {
+        let mut map = map_write();
+        let mut prot = prot_write(&map);
+        if !touches(&map, &prot) {
             return;
         }
         // What it showed is gone already: nothing to keep.
         let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Remap);
-        mark_changed_with_aliases(&mut g, first, last, false);
+        mark_changed_with_aliases(&map, &mut prot, first, last, false);
         if OPEN_PAGES.load(Ordering::Relaxed) > 0 {
-            let open: Vec<usize> = g.open.range(first..last).map(|(&p, _)| p).collect();
+            let open: Vec<usize> = prot.open.range(first..last).map(|(&p, _)| p).collect();
             for page in open {
-                close(&mut g, page);
+                close(&map, &mut prot, page);
             }
         }
         // Nor what it was: asked about again when next guarded.
-        let gone: Vec<usize> = g.vetted.range(first..last).map(|(&p, _)| p).collect();
+        let gone: Vec<usize> = prot.vetted.range(first..last).map(|(&p, _)| p).collect();
         for page in gone {
-            g.vetted.remove(&page);
+            prot.vetted.remove(&page);
         }
         // What it showed is not what it shows now: its links go, both ways.
         // Any former alias outside `[first, last)` that lost its last watched
-        // partner is unguarded so no orphan guards remain in `g.protected`.
-        let stale: Vec<usize> = g.alias_of.range(first..last).map(|(&p, _)| p).collect();
-        // mac: under the guard lock, as [`LINKS_MADE`] (`MACBOX_FLIGHTS_FOOTPRINT`).
+        // partner is unguarded so no orphan guards remain in `prot.protected`.
+        let stale: Vec<usize> = map.alias_of.range(first..last).map(|(&p, _)| p).collect();
+        // mac: under `MAP.write()`, as [`LINKS_MADE`] (`MACBOX_FLIGHTS_FOOTPRINT`).
         if !stale.is_empty() {
             LINKS_GONE.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         let mut unlinked = Vec::new();
         for page in stale {
-            g.remove_alias_page_into(page, &mut unlinked);
+            map.remove_alias_page_into(page, &mut unlinked);
         }
         unlinked.retain(|&p| p < first || p >= last);
-        let orphan_free = collect_unwatched_pages(&mut g, unlinked);
-        // Only lock `PAGE_LOCKS[s]` for stripes that currently hold protected
-        // pages in `[first, last)` or have a concurrent `protect_*` in flight.
-        let mut mask = [0u64; STRIPE_MASK_WORDS];
-        for &p in g.protected.range(first..last) {
-            let s = page_stripe(p);
-            mask[s >> 6] |= 1u64 << (s & 63);
-        }
-        let overlapped = stripe_mask_for_ranges(&[(first, last)]);
-        for (wi, &w) in overlapped.iter().enumerate() {
-            let mut rem = w & !mask[wi];
-            while rem != 0 {
-                let bit = rem.trailing_zeros() as usize;
-                rem &= rem - 1;
-                let s = wi * 64 + bit;
-                if PROTECTING_STRIPES[s].load(Ordering::Acquire) != 0 {
-                    mask[wi] |= 1u64 << bit;
-                }
-            }
-        }
-        (mask, orphan_free)
+        let orphan_free = collect_unwatched_pages(&map, &mut prot, unlinked);
+        (needed_stripes_for_ranges(&prot, &[(first, last)], true), orphan_free)
     };
-    if need_open_mask.iter().any(|&w| w != 0) {
-        open_ranges_with_mask(&[(first, last)], need_open_mask, false, true);
+    if !stripes.is_empty() {
+        open_ranges_in_stripes(&[(first, last)], &stripes, false, true);
     }
     if !orphan_free.is_empty() {
         open_free_pages_by_stripe(&orphan_free);
@@ -3670,26 +4314,51 @@ pub(crate) fn notify_written(at: usize, len: usize) -> usize {
         return 0;
     }
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
-    // From staged-copy (`MACBOX_NMT_COPIES=locks`): nothing held there is
-    // found with the lock shared; held is marked with it held for writing.
-    let held = |g: &Guards| {
-        g.holders.range(first..last).next().is_some() || g.alias_of.range(first..last).next().is_some()
+    if !range_may_be_watched(first, last, false) {
+        return 0;
+    }
+    let held = |map: &MapState| {
+        map.holders.range(first..last).next().is_some()
+            || (!map.alias_of.is_empty() && map.alias_of.range(first..last).next().is_some())
     };
-    if crate::nmt_copies::locks() && !held(&*guards_read()) {
-        return 0;
+    #[cfg(not(feature = "diagnostics"))]
+    {
+        let map = map_read();
+        if !held(&map) {
+            return 0;
+        }
+        let mut marked = map.holders.range(first..last).count();
+        let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Gpu);
+        mark_changed_read(&map, first, last, false);
+        if !map.alias_of.is_empty() {
+            for (_, o) in map.alias_of.range(first..last) {
+                for &page in o {
+                    if map.holders.contains_key(&page) {
+                        marked += 1;
+                    }
+                    mark_changed_read(&map, page, page + 1, false);
+                }
+            }
+        }
+        marked
     }
-    let mut g = guards();
-    if !held(&*g) {
-        return 0;
+    #[cfg(feature = "diagnostics")]
+    {
+        let map = map_read();
+        if !held(&map) {
+            return 0;
+        }
+        let mut prot = prot_write(&map);
+        let others: Vec<usize> = map.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
+        let marked = map.holders.range(first..last).count()
+            + others.iter().filter(|p| map.holders.contains_key(p)).count();
+        let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Gpu);
+        mark_changed(&map, &mut prot, first, last, false);
+        for page in others {
+            mark_changed(&map, &mut prot, page, page + 1, false);
+        }
+        marked
     }
-    let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
-    let marked = g.holders.range(first..last).count() + others.iter().filter(|p| g.holders.contains_key(p)).count();
-    let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Gpu);
-    mark_changed(&mut g, first, last, false);
-    for page in others {
-        mark_changed(&mut g, page, page + 1, false);
-    }
-    marked
 }
 
 /// What shaders wrote into host copies of `[at, at + len)` is dropped:
@@ -3702,19 +4371,22 @@ pub(crate) fn notify_written(at: usize, len: usize) -> usize {
 /// were uploaded again for nothing: 19 % of the uploads, run evict3).
 pub(crate) fn retake(at: usize, len: usize) {
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
+    if !range_may_be_watched(first, last, false) {
+        return;
+    }
     // Marks only the trackers' own sets, under their own locks.
-    let g = guards_read();
-    let others: Vec<usize> = g.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
-    mark_copies(&g, first, last);
+    let map = map_read();
+    let others: Vec<usize> = map.alias_of.range(first..last).flat_map(|(_, o)| o.iter().copied()).collect();
+    mark_copies(&map, first, last);
     for page in others {
-        mark_copies(&g, page, page + 1);
+        mark_copies(&map, page, page + 1);
     }
 }
 
 /// Pages `[first, last)` count as changed in every host buffer copy's
 /// tracker holding them.
-fn mark_copies(g: &Guards, first: usize, last: usize) {
-    for (&page, holders) in g.holders.range(first..last) {
+fn mark_copies(map: &MapState, first: usize, last: usize) {
+    for (&page, holders) in map.holders.range(first..last) {
         for c in holders.iter().filter(|c| c.3) {
             let mut set = c.0.lock().unwrap_or_else(|e| e.into_inner());
             set_dirty(c.2, true);
@@ -3724,37 +4396,49 @@ fn mark_copies(g: &Guards, first: usize, last: usize) {
 }
 
 /// Batched [`title_memory_aliased`] for multi-page `XMem` view mappings:
-/// links all `(at, others)` pages under one `GUARDS.write()` hold and guards
-/// newly-aliased pages per stripe outside `GUARDS`.
+/// links all `(at, others)` pages in chunked `MAP.write()` holds and guards
+/// newly-aliased pages per stripe outside `MAP`/`PROT`.
 pub fn title_memory_aliased_many(items: &[(usize, Vec<usize>)]) {
     if items.is_empty() || items.iter().all(|(_, others)| others.is_empty()) {
         return;
     }
+    const MAX_ALIAS_CHUNK: usize = 128;
     let mut to_protect: Vec<usize> = Vec::new();
-    {
-        let mut g = guards();
+    let mut to_close: Vec<usize> = Vec::new();
+    for chunk in items.chunks(MAX_ALIAS_CHUNK) {
+        let mut map = map_write();
         let open_any = OPEN_PAGES.load(Ordering::Relaxed) > 0;
-        for (at, others) in items {
-            if others.is_empty() {
-                continue;
-            }
-            let page = at / PAGE;
-            if open_any {
-                for p in std::iter::once(page).chain(others.iter().map(|&o| o / PAGE)) {
-                    if g.open.contains_key(&p) {
-                        close(&mut g, p);
+        to_close.clear();
+        {
+            let prot = prot_read(&map);
+            for (at, others) in chunk {
+                if others.is_empty() {
+                    continue;
+                }
+                let page = at / PAGE;
+                if open_any {
+                    for p in std::iter::once(page).chain(others.iter().map(|&o| o / PAGE)) {
+                        if prot.open.contains_key(&p) {
+                            to_close.push(p);
+                        }
                     }
                 }
-            }
-            for &other in others {
-                for (x, y) in [(other / PAGE, page), (page, other / PAGE)] {
-                    if g.add_alias_link(x, y) {
-                        LINKS_MADE.fetch_add(1, std::sync::atomic::Ordering::Release);
+                for &other in others {
+                    for (x, y) in [(other / PAGE, page), (page, other / PAGE)] {
+                        if map.add_alias_link(x, y) {
+                            LINKS_MADE.fetch_add(1, std::sync::atomic::Ordering::Release);
+                        }
                     }
                 }
+                if others.iter().any(|&o| prot.protected.contains(&(o / PAGE))) && map.is_watched(page) {
+                    to_protect.push(page);
+                }
             }
-            if others.iter().any(|&o| g.protected.contains(&(o / PAGE))) && g.is_watched(page) {
-                to_protect.push(page);
+        }
+        if !to_close.is_empty() {
+            let mut prot = prot_write(&map);
+            for &p in &to_close {
+                close(&map, &mut prot, p);
             }
         }
     }
@@ -3769,10 +4453,11 @@ pub fn title_memory_aliased_many(items: &[(usize, Vec<usize>)]) {
         if !failed.is_empty() {
             let mut to_open = Vec::new();
             {
-                let mut g = guards();
+                let map = map_read();
+                let mut prot = prot_write(&map);
                 let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Alias);
                 for page in failed {
-                    changed_collect_guarded(&mut g, page, page + 1, false, &mut to_open);
+                    changed_collect_guarded(&map, &mut prot, page, page + 1, false, &mut to_open);
                 }
             }
             if !to_open.is_empty() {
@@ -3794,23 +4479,36 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
     }
     let page = at / PAGE;
     let need_protect = {
-        let mut g = guards();
-        // mac: a page shown twice is guarded again (`MACBOX_HOT_OPEN`).
-        for p in std::iter::once(page).chain(others.iter().map(|&o| o / PAGE)) {
-            if g.open.contains_key(&p) {
-                close(&mut g, p);
-            }
-        }
-        for &other in others {
-            for (x, y) in [(other / PAGE, page), (page, other / PAGE)] {
-                if g.add_alias_link(x, y) {
-                    // mac: under the guard lock, so that a reader of the links
-                    // that saw this count saw the links before it.
-                    LINKS_MADE.fetch_add(1, std::sync::atomic::Ordering::Release);
+        let mut map = map_write();
+        let open_any = OPEN_PAGES.load(Ordering::Relaxed) > 0;
+        let mut to_close = Vec::new();
+        let need_protect = {
+            let prot = prot_read(&map);
+            if open_any {
+                for p in std::iter::once(page).chain(others.iter().map(|&o| o / PAGE)) {
+                    if prot.open.contains_key(&p) {
+                        to_close.push(p);
+                    }
                 }
             }
+            for &other in others {
+                for (x, y) in [(other / PAGE, page), (page, other / PAGE)] {
+                    if map.add_alias_link(x, y) {
+                        // mac: under `MAP.write()`, so that a reader of the links
+                        // that saw this count saw the links before it.
+                        LINKS_MADE.fetch_add(1, std::sync::atomic::Ordering::Release);
+                    }
+                }
+            }
+            others.iter().any(|&o| prot.protected.contains(&(o / PAGE))) && map.is_watched(page)
+        };
+        if !to_close.is_empty() {
+            let mut prot = prot_write(&map);
+            for p in to_close {
+                close(&map, &mut prot, p);
+            }
         }
-        others.iter().any(|&o| g.protected.contains(&(o / PAGE))) && g.is_watched(page)
+        need_protect
     };
     // If the new mapping cannot be guarded (a write the guards do not see is
     // under way through it), the page is changed; its bytes now may hold that
@@ -3818,9 +4516,10 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
     if need_protect && protect_pages_by_stripe(&[page], &[], &mut Vec::new()).is_empty() {
         let mut to_open = Vec::new();
         {
-            let mut g = guards();
+            let map = map_read();
+            let mut prot = prot_write(&map);
             let _why = crate::memory_kinds::marking(crate::memory_kinds::Why::Alias);
-            changed_collect_guarded(&mut g, page, page + 1, false, &mut to_open);
+            changed_collect_guarded(&map, &mut prot, page, page + 1, false, &mut to_open);
         }
         if !to_open.is_empty() {
             open_pages_by_stripe(&to_open, true, false);
@@ -3832,10 +4531,10 @@ pub fn title_memory_aliased(at: usize, others: &[usize]) {
 /// runtime told when it mapped it (tracked or not): a write here changes
 /// the bytes there. Asked at submission, by a batch of refreshes that
 /// keeps what a copy into title memory cannot have changed; it takes the
-/// guard lock for one lookup and allocates nothing under it.
+/// `MAP` read lock for one lookup and allocates nothing under it.
 pub(crate) fn aliased(at: usize, len: usize) -> bool {
     let (first, last) = (at / PAGE, at.saturating_add(len).div_ceil(PAGE));
-    guards_read().alias_of.range(first..last).next().is_some()
+    map_read().alias_of.range(first..last).next().is_some()
 }
 
 /// mac: links between addresses made so far ([`title_memory_aliased`]):
@@ -3865,12 +4564,12 @@ pub(crate) fn links_gone() -> u64 {
 /// page of a range. One take of the guard lock (`crate::host::unwaited::
 /// flights`, for the submission left to the GPU).
 pub(crate) fn shown_elsewhere(ranges: impl Iterator<Item = (usize, usize)>, out: &mut Vec<usize>) {
-    let g = guards_read();
-    if g.alias_of.is_empty() {
+    let map = map_read();
+    if map.alias_of.is_empty() {
         return;
     }
     for (from, to) in ranges {
-        for (_, others) in g.alias_of.range(from / PAGE..to.div_ceil(PAGE)) {
+        for (_, others) in map.alias_of.range(from / PAGE..to.div_ceil(PAGE)) {
             out.extend(others.iter().map(|&o| o * PAGE));
         }
     }
@@ -3940,9 +4639,10 @@ fn install() {
         IN_FAULT.with(|f| f.set(true));
         let _stripe = page_lock(page_stripe(page));
         let open_end = {
-            let mut g = guards();
+            let map = map_read();
+            let mut prot = prot_write(&map);
             IN_FAULT.with(|f| f.set(false));
-            if g.protected.remove(&page) {
+            if prot.remove_protected(page) {
                 let streak = LAST_FAULT.with(|c| {
                     let (next, s) = c.get();
                     if next == page { s.saturating_add(1) } else { 0 }
@@ -3957,25 +4657,25 @@ fn install() {
                 let stripe_end = (page & !(stripe_pages - 1)) + stripe_pages;
                 let mut end = page + 1;
                 if streak >= 1 && end < stripe_end {
-                    let is_heap_only = |g: &Guards, p: usize| {
-                        !g.alias_of.contains_key(&p)
-                            && g.holders.get(&p).is_some_and(|hs| {
+                    let is_heap_only = |map: &MapState, p: usize| {
+                        !map.alias_of.contains_key(&p)
+                            && map.holders.get(&p).is_some_and(|hs| {
                                 !hs.is_empty() && hs.iter().all(|c| c.5 == crate::nmt_pages::Kind::Heap)
                             })
                     };
-                    if is_heap_only(&g, page) {
+                    if is_heap_only(&map, page) {
                         let max_pages = match streak {
                             1 => 4,
                             2 => 8,
                             _ => 16,
                         };
                         let limit = (page + max_pages).min(stripe_end);
-                        while end < limit && g.protected.contains(&end) && is_heap_only(&g, end) {
-                            g.protected.remove(&end);
+                        while end < limit && prot.protected.contains(&end) && is_heap_only(&map, end) {
+                            prot.remove_protected(end);
                             end += 1;
                         }
-                    } else if !g.alias_of.contains_key(&page)
-                        && let Some(hs) = g.holders.get(&page)
+                    } else if !map.alias_of.contains_key(&page)
+                        && let Some(hs) = map.holders.get(&page)
                         && hs.len() == 1
                         && !hs[0].6.load(Ordering::Acquire)
                     {
@@ -3983,19 +4683,20 @@ fn install() {
                         let max_pages = if streak == 1 { 2 } else { 4 };
                         let limit = (page + max_pages).min(stripe_end);
                         while end < limit
-                            && g.protected.contains(&end)
-                            && !g.alias_of.contains_key(&end)
-                            && g.holders
+                            && prot.protected.contains(&end)
+                            && !map.alias_of.contains_key(&end)
+                            && map
+                                .holders
                                 .get(&end)
                                 .is_some_and(|ehs| ehs.len() == 1 && Arc::as_ptr(&ehs[0]) == target)
                         {
-                            g.protected.remove(&end);
+                            prot.remove_protected(end);
                             end += 1;
                         }
-                    } else if !g.holders.contains_key(&page)
-                        && let Some(aliases) = g.alias_of.get(&page)
+                    } else if !map.holders.contains_key(&page)
+                        && let Some(aliases) = map.alias_of.get(&page)
                         && aliases.len() == 1
-                        && let Some(hs) = g.holders.get(&aliases[0])
+                        && let Some(hs) = map.holders.get(&aliases[0])
                         && hs.len() == 1
                         && !hs[0].6.load(Ordering::Acquire)
                     {
@@ -4003,26 +4704,27 @@ fn install() {
                         let max_pages = if streak == 1 { 2 } else { 4 };
                         let limit = (page + max_pages).min(stripe_end);
                         while end < limit
-                            && g.protected.contains(&end)
-                            && !g.holders.contains_key(&end)
-                            && g.alias_of.get(&end).is_some_and(|ea| {
+                            && prot.protected.contains(&end)
+                            && !map.holders.contains_key(&end)
+                            && map.alias_of.get(&end).is_some_and(|ea| {
                                 ea.len() == 1
-                                    && g.holders
+                                    && map
+                                        .holders
                                         .get(&ea[0])
                                         .is_some_and(|ehs| ehs.len() == 1 && Arc::as_ptr(&ehs[0]) == target)
                             })
                         {
-                            g.protected.remove(&end);
+                            prot.remove_protected(end);
                             end += 1;
                         }
                     }
                 }
                 LAST_FAULT.with(|c| c.set((end, streak)));
                 let why = crate::memory_kinds::marking(crate::memory_kinds::Why::Fault);
-                mark_changed_with_aliases(&mut g, page, end, true);
+                mark_changed_with_aliases(&map, &mut prot, page, end, true);
                 drop(why);
-                let is_heap_page = !g.alias_of.contains_key(&page)
-                    && g.holders.get(&page).is_some_and(|hs| {
+                let is_heap_page = !map.alias_of.contains_key(&page)
+                    && map.holders.get(&page).is_some_and(|hs| {
                         !hs.is_empty() && hs.iter().all(|c| c.5 == crate::nmt_pages::Kind::Heap)
                     });
                 if is_heap_page {
@@ -4047,7 +4749,7 @@ fn install() {
                 // pages stay guarded.
                 for p in page..end {
                     note_faulted(p);
-                    if let Some(others) = g.alias_of.get(&p) {
+                    if let Some(others) = map.alias_of.get(&p) {
                         for &a in others {
                             note_faulted(a);
                         }
@@ -4057,7 +4759,7 @@ fn install() {
                     DIAG[6].fetch_add((end - page - 1) as u64, Ordering::Relaxed);
                 }
                 // mac: by what holds the page (`MACBOX_NMT_PAGES`; one load without it).
-                count_fault(&g, page);
+                count_fault(&map, page);
                 end
             } else {
                 0
@@ -4265,14 +4967,37 @@ pub(crate) fn writing_runs(runs: &[(usize, usize)]) -> WritingRuns {
     if runs.is_empty() {
         return WritingRuns { runs: Vec::new() };
     }
-    {
-        let mut g = guards();
-        for &(first, last) in runs {
-            g.busy.push((first, last));
-            mark_changed_with_aliases(&mut g, first, last, true);
-        }
+    busy_push_many(runs);
+    if !runs.iter().any(|&(f, l)| range_may_be_watched(f, l, true)) {
+        return WritingRuns {
+            runs: runs.to_vec(),
+        };
     }
-    open_ranges_by_stripe(runs, true, false);
+    #[cfg(not(feature = "diagnostics"))]
+    let stripes = {
+        let map = map_read();
+        for &(first, last) in runs {
+            mark_changed_with_aliases_read(&map, first, last, true);
+        }
+        if runs.iter().any(|&(f, l)| range_may_be_protected(f, l, true)) {
+            let prot = prot_read(&map);
+            needed_stripes_for_ranges(&prot, runs, true)
+        } else {
+            Vec::new()
+        }
+    };
+    #[cfg(feature = "diagnostics")]
+    let stripes = {
+        let map = map_read();
+        let mut prot = prot_write(&map);
+        for &(first, last) in runs {
+            mark_changed_with_aliases(&map, &mut prot, first, last, true);
+        }
+        needed_stripes_for_ranges(&prot, runs, true)
+    };
+    if !stripes.is_empty() {
+        open_ranges_in_stripes(runs, &stripes, true, false);
+    }
     WritingRuns {
         runs: runs.to_vec(),
     }
@@ -4280,7 +5005,7 @@ pub(crate) fn writing_runs(runs: &[(usize, usize)]) -> WritingRuns {
 
 impl WritingRuns {
     /// Ends the busy intervals and re-guards `taken` (page numbers) per stripe
-    /// outside `GUARDS`.
+    /// outside `MAP`/`PROT`.
     pub(crate) fn finish_and_take(mut self, tracked: &Tracked, taken: &[usize]) {
         let runs = std::mem::take(&mut self.runs);
         if runs.is_empty() && taken.is_empty() {
@@ -4290,26 +5015,55 @@ impl WritingRuns {
         let mut sorted_taken: Vec<usize> = taken.to_vec();
         sorted_taken.sort_unstable();
         sorted_taken.dedup();
-        {
-            let mut g = guards();
+        #[cfg(not(feature = "diagnostics"))]
+        let stripes = {
+            let map = map_read();
             for &(first, last) in &runs {
-                if let Some(i) = g.busy.iter().position(|&r| r == (first, last)) {
-                    g.busy.swap_remove(i);
+                mark_changed_with_aliases_read(&map, first, last, false);
+            }
+            let has_aliases = !sorted_taken.is_empty()
+                && !map.alias_of.is_empty()
+                && sorted_taken.iter().any(|p| map.alias_of.contains_key(p));
+            let needs_prot = has_aliases || runs.iter().any(|&(f, l)| range_may_be_protected(f, l, false));
+            if needs_prot {
+                let prot = prot_read(&map);
+                if has_aliases {
+                    alias_pages = sorted_taken
+                        .iter()
+                        .flat_map(|p| map.alias_of.get(p).into_iter().flatten().copied())
+                        .filter(|a| !prot.protected.contains(a))
+                        .collect();
+                    alias_pages.sort_unstable();
+                    alias_pages.dedup();
                 }
-                mark_changed_with_aliases(&mut g, first, last, false);
+                needed_stripes_for_ranges(&prot, &runs, false)
+            } else {
+                Vec::new()
+            }
+        };
+        #[cfg(feature = "diagnostics")]
+        let stripes = {
+            let map = map_read();
+            let mut prot = prot_write(&map);
+            for &(first, last) in &runs {
+                mark_changed_with_aliases(&map, &mut prot, first, last, false);
             }
             if !sorted_taken.is_empty() {
                 alias_pages = sorted_taken
                     .iter()
-                    .flat_map(|p| g.alias_of.get(p).into_iter().flatten().copied())
-                    .filter(|a| !g.protected.contains(a))
+                    .flat_map(|p| map.alias_of.get(p).into_iter().flatten().copied())
+                    .filter(|a| !prot.protected.contains(a))
                     .collect();
                 alias_pages.sort_unstable();
                 alias_pages.dedup();
             }
+            needed_stripes_for_ranges(&prot, &runs, false)
+        };
+        if !stripes.is_empty() {
+            open_ranges_in_stripes(&runs, &stripes, false, false);
         }
         if !runs.is_empty() {
-            open_ranges_by_stripe(&runs, false, false);
+            busy_remove_many(&runs);
         }
         let mut alias_unmapped = Vec::new();
         if !alias_pages.is_empty() {
@@ -4335,16 +5089,36 @@ impl Drop for WritingRuns {
             return;
         }
         let runs = std::mem::take(&mut self.runs);
-        {
-            let mut g = guards();
-            for &(first, last) in &runs {
-                if let Some(i) = g.busy.iter().position(|&r| r == (first, last)) {
-                    g.busy.swap_remove(i);
-                }
-                mark_changed_with_aliases(&mut g, first, last, false);
-            }
+        if !runs.iter().any(|&(f, l)| range_may_be_watched(f, l, false)) {
+            busy_remove_many(&runs);
+            return;
         }
-        open_ranges_by_stripe(&runs, false, false);
+        #[cfg(not(feature = "diagnostics"))]
+        let stripes = {
+            let map = map_read();
+            for &(first, last) in &runs {
+                mark_changed_with_aliases_read(&map, first, last, false);
+            }
+            if runs.iter().any(|&(f, l)| range_may_be_protected(f, l, false)) {
+                let prot = prot_read(&map);
+                needed_stripes_for_ranges(&prot, &runs, false)
+            } else {
+                Vec::new()
+            }
+        };
+        #[cfg(feature = "diagnostics")]
+        let stripes = {
+            let map = map_read();
+            let mut prot = prot_write(&map);
+            for &(first, last) in &runs {
+                mark_changed_with_aliases(&map, &mut prot, first, last, false);
+            }
+            needed_stripes_for_ranges(&prot, &runs, false)
+        };
+        if !stripes.is_empty() {
+            open_ranges_in_stripes(&runs, &stripes, false, false);
+        }
+        busy_remove_many(&runs);
     }
 }
 
@@ -4363,14 +5137,18 @@ pub(crate) mod tests {
         // SAFETY: as above.
         assert_ne!(unsafe { VirtualProtect(block.cast(), PAGE, PAGE_READONLY, &mut old) }, 0);
         {
-            let _g = guards();
+            let map = map_write();
+            let _prot = prot_write(&map);
             // SAFETY: inside the block; the handler gives write access back.
             unsafe { block.add(100).write_volatile(7) };
         }
         // SAFETY: as above.
         assert_eq!(unsafe { block.add(100).read_volatile() }, 7);
         assert!(writable(block as usize));
-        drop(guards());
+        {
+            let map = map_read();
+            drop(prot_write(&map));
+        }
         assert!(OPENED_UNDER_LOCK.iter().all(|s| s.load(std::sync::atomic::Ordering::Relaxed) != block as usize / PAGE));
         // SAFETY: allocated above.
         assert_ne!(unsafe { VirtualFree(block.cast(), 0, MEM_RELEASE) }, 0);
@@ -4460,9 +5238,10 @@ pub(crate) mod tests {
             len += info.RegionSize;
         }
         let (first, last) = (p / PAGE, (p + len).div_ceil(PAGE));
-        let g = guards();
-        g.protected.range(first..last).next().is_some()
-            || g.holders.range(first..last).next().is_some()
+        let map = map_read();
+        let prot = prot_read(&map);
+        prot.protected.range(first..last).next().is_some()
+            || map.holders.range(first..last).next().is_some()
     }
 
     /// Everything is changed at first; after taking, only what is written
@@ -5713,7 +6492,7 @@ pub(crate) mod tests {
         assert!(read_only(held_a) && read_only(alias_a));
         drop(ta);
         assert!(!read_only(held_a) && !read_only(alias_a), "drop must unguard orphan alias");
-        assert!(!guards().protected.contains(&(alias_a / PAGE)));
+        assert!(!prot_read(&map_read()).protected.contains(&(alias_a / PAGE)));
         title_memory_remapped(held_a, 2 * PAGE);
 
         // 2. Tracked::drop_many unguards alias_b when held_b drops, but keeps
@@ -5728,7 +6507,7 @@ pub(crate) mod tests {
         assert!(read_only(alias_b), "alias_b still watched via held_c");
         Tracked::drop_many(vec![tc]);
         assert!(!read_only(alias_b), "drop_many must unguard alias_b once all holders drop");
-        assert!(!guards().protected.contains(&(alias_b / PAGE)));
+        assert!(!prot_read(&map_read()).protected.contains(&(alias_b / PAGE)));
         title_memory_remapped(held_b, 3 * PAGE);
 
         // 3. title_memory_remapped on held_c unguards alias_c (outside remap range).
@@ -5739,9 +6518,126 @@ pub(crate) mod tests {
         title_memory_remapped(held_c, PAGE);
         assert!(!read_only(held_c));
         assert!(!read_only(alias_c), "remap must unguard former alias outside remap range");
-        assert!(!guards().protected.contains(&(alias_c / PAGE)));
+        assert!(!prot_read(&map_read()).protected.contains(&(alias_c / PAGE)));
         drop(tc2);
         title_memory_remapped(alias_c, PAGE);
+    }
+
+    /// `WATCHED_BUCKETS` must maintain exact low-32 (holder + alias-to-holder)
+    /// and high-32 (protected) refcounts across track, alias, guard, fault,
+    /// remap, and drop without leaking counts or missing watched/protected pages.
+    #[test]
+    fn watched_buckets_track_holders_aliases_and_protections_exactly() {
+        let base = pool(4);
+        let p0 = base / PAGE;
+        let p1 = p0 + 1;
+        let p2 = p0 + 2;
+        let p3 = p0 + 3;
+        let bucket = |p: usize| WATCHED_BUCKETS[p & (WATCHED_BUCKETS_LEN - 1)].load(Ordering::SeqCst);
+        let b0_init = bucket(p0);
+        let b1_init = bucket(p1);
+        let b2_init = bucket(p2);
+        let b3_init = bucket(p3);
+
+        // 1. Track p0: low 32 increments by 1, high 32 unchanged (unprotected).
+        let t0 = track(base, PAGE, false).expect("tracked p0");
+        assert_eq!(bucket(p0), b0_init + 1);
+        assert!(range_may_be_watched(p0, p0 + 1, false));
+        assert!(!range_may_be_protected(p0, p0 + 1, false) || (b0_init >> 32) > 0);
+
+        // 2. Alias p1 <-> p0 while p0 is held: p1 gains watched (+1), p0 unchanged (p1 unheld).
+        title_memory_aliased(base + PAGE, &[base]);
+        assert_eq!(bucket(p0), b0_init + 1);
+        assert_eq!(bucket(p1), b1_init + 1);
+
+        // 3. Take p0: both p0 and alias p1 become protected (high 32 += 1).
+        assert_eq!(t0.take(base, base + PAGE), [(base, base + PAGE)]);
+        assert_eq!(bucket(p0), b0_init + 1 + PROTECTED_BUCKET_ONE);
+        assert_eq!(bucket(p1), b1_init + 1 + PROTECTED_BUCKET_ONE);
+        assert!(range_may_be_protected(p0, p0 + 1, false));
+        assert!(range_may_be_protected(p1, p1 + 1, false));
+
+        // 4. Write fault on p1 opens p1 (high 32 -= 1), leaves p0 protected.
+        // SAFETY: guarded page owned by this test.
+        unsafe { ((base + PAGE) as *mut u8).write_volatile(0x42) };
+        assert_eq!(bucket(p1), b1_init + 1);
+        assert_eq!(bucket(p0), b0_init + 1 + PROTECTED_BUCKET_ONE);
+
+        // 5. Aliased unheld pages p2 <-> p3 must NOT bump watched buckets.
+        title_memory_aliased(base + 2 * PAGE, &[base + 3 * PAGE]);
+        assert_eq!(bucket(p2), b2_init);
+        assert_eq!(bucket(p3), b3_init);
+        title_memory_remapped(base + 2 * PAGE, 2 * PAGE);
+        assert_eq!(bucket(p2), b2_init);
+        assert_eq!(bucket(p3), b3_init);
+
+        // 6. Drop t0 and remap p0..p1: all refcounts return to exact initial values.
+        drop(t0);
+        assert_eq!(bucket(p0), b0_init);
+        assert_eq!(bucket(p1), b1_init);
+        title_memory_remapped(base, 2 * PAGE);
+        assert_eq!(bucket(p0), b0_init);
+        assert_eq!(bucket(p1), b1_init);
+        free(base);
+    }
+
+    /// Concurrent `MAP.read()` notifications (`title_memory_written_pages`,
+    /// `writing`), `MAP.write()` (`title_memory_aliased`/`remapped`), and
+    /// `PROT.write()` (`take_many`, CPU write faults) must never deadlock or
+    /// lose a post-write dirty notification.
+    #[test]
+    fn concurrent_map_prot_and_watched_buckets_stay_consistent() {
+        crate::nmt_copies::tests::set(Some("locks"));
+        let base = pool(8);
+        let t = Arc::new(track(base, 4 * PAGE, false).expect("tracked"));
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let unwatched_base = base + 4 * PAGE;
+
+        let t_wr = Arc::clone(&t);
+        let s_wr = Arc::clone(&stop);
+        let writer = std::thread::spawn(move || {
+            let mut i = 0usize;
+            while !s_wr.load(Ordering::Relaxed) {
+                let p = base + (i % 4) * PAGE;
+                // SAFETY: writable/guarded pool pages owned by this test.
+                unsafe { (p as *mut u32).write_volatile(i as u32) };
+                title_memory_written_pages(&[unwatched_base, p]);
+                let _w = writing(unwatched_base, 2 * PAGE);
+                i += 1;
+            }
+            drop(t_wr);
+        });
+
+        let s_al = Arc::clone(&stop);
+        let aliaser = std::thread::spawn(move || {
+            for _ in 0..40 {
+                title_memory_aliased(base + 6 * PAGE, &[base]);
+                std::thread::yield_now();
+                title_memory_remapped(base + 6 * PAGE, PAGE);
+            }
+            s_al.store(true, Ordering::Relaxed);
+        });
+
+        while !stop.load(Ordering::Relaxed) {
+            let _ = Tracked::take_many(&[(&*t, base, base + 4 * PAGE)]);
+        }
+        aliaser.join().expect("aliaser");
+        writer.join().expect("writer");
+
+        // Final take + write must still observe the write cleanly.
+        let _ = Tracked::take_many(&[(&*t, base, base + 4 * PAGE)]);
+        assert!(t.clean());
+        {
+            let _w = writing(base, PAGE);
+            assert!(writable(base));
+            // SAFETY: unguarded by `writing`.
+            unsafe { (base as *mut u32).write_volatile(0xDEAD_BEEF) };
+        }
+        assert!(!t.clean());
+        drop(t);
+        title_memory_remapped(base, 8 * PAGE);
+        crate::nmt_copies::tests::set(None);
+        free(base);
     }
 
     #[test]
