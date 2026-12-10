@@ -38,7 +38,10 @@ Display & Upscaling:
                                   --window is then ignored. The title renders at the same
                                   resolution; only upscaling and frame generation output grow
   --retina | --no-retina          Toggle Retina HiDPI backing (MACBOX_METAL_RETINA)
-  --fg | --no-fg                  Toggle MetalFX Frame Generation (MACBOX_METALFX_FG)
+  --fg | --no-fg                  Toggle MetalFX Frame Generation (MACBOX_METALFX_FG). It needs
+                                  the title's FidelityFX temporal upscaler (depth and motion
+                                  vectors); some titles use it only with --console series-s or
+                                  another upscaler setting. The HUD shows FG only when it works
   --fps-hud | --no-fps-hud        Toggle in-window FPS/RAM HUD (MACBOX_FPS_HUD)
 
 Memory & Textures:

@@ -2630,6 +2630,8 @@ static _Atomic int fg_snap_valid;
 // Set by the first depth/motion snapshot `K_TEMPORAL_UPSCALE` takes; until then
 // frame interpolation has no inputs (see `fg_idle_note`).
 static _Atomic int fg_snap_ever;
+// Temporal upscale commands seen, snapshot or not (`fg_idle_note`).
+static _Atomic u64 fg_upscales_seen;
 static _Atomic int fg_prev_ready;
 static _Atomic int fg_inflight_drawables;
 static _Atomic u64 fg_present_prev_ns;
@@ -2735,12 +2737,17 @@ static void fg_idle_note(double report_s, u64 interp_shown)
     idle_s += report_s;
     if (idle_s < 60.0) return;
     said = 1;
+    u64 upscales = atomic_load_explicit(&fg_upscales_seen, memory_order_relaxed);
     fprintf(stderr,
             "macbox_metal: MetalFX frame interpolation is on (MACBOX_METALFX_FG=1) but idle: in %.0f s of "
-            "presented frames the title ran no FidelityFX temporal upscale, which is where interpolation takes "
-            "its depth and motion vectors, so no frame was interpolated; MACBOX_METALFX_FG=0 (--no-fg) skips "
+            "presented frames %s, which is where interpolation takes its depth and motion vectors, so no frame "
+            "was interpolated. Some titles use their upscaler only under another console profile (try "
+            "--console series-s) or another upscaler setting in the title; MACBOX_METALFX_FG=0 (--no-fg) skips "
             "the idle FG bookkeeping\n",
-            idle_s);
+            idle_s,
+            upscales ? "the title's FidelityFX temporal upscale ran without depth and motion vectors that "
+                       "interpolation can use"
+                     : "the title ran no FidelityFX temporal upscale");
 }
 
 // FG pacing base: the title's own frame cadence, from the GPU end times of the

@@ -2108,6 +2108,7 @@ static NTSTATUS submit(void *p)
                 id<MTLTexture> reactive_tex = o[4] ? OBJ(o[4]) : nil;
                 id<MTLTexture> dst_tex = o[5] ? OBJ(o[5]) : nil;
                 if (!color_tex || !dst_tex) { ok = 0; break; }
+                atomic_fetch_add_explicit(&fg_upscales_seen, 1, memory_order_relaxed);
                 uint32_t in_w = (uint32_t)(o[6] & 0xffffffffull);
                 uint32_t in_h = (uint32_t)(o[6] >> 32);
                 uint32_t out_w = (uint32_t)(o[7] & 0xffffffffull);
