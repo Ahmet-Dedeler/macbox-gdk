@@ -63,7 +63,7 @@ static NTSTATUS submit(void *p)
         u64 cur_vb_buf[32] = {0}, cur_vb_off[32] = {0}, cur_vb_str[32] = {0};
         uint8_t cur_vb_set[32] = {0};
         int cur_has_raster = 0, cur_has_blend = 0, cur_has_sref = 0;
-        int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0;
+        int compute_dirty = 0, render_dirty = 0, rect_expanded_next = 0, in_shadow_sync = 0;
         // Compute encoder dispatch mode (`MACBOX_METAL_SERIAL_COMPUTE`):
         // - default (`0`): full `MTLDispatchTypeConcurrent` (only explicit
         //   D3D12 barriers synchronize dispatches; independent dispatches
@@ -449,6 +449,7 @@ static NTSTATUS submit(void *p)
             DBG_MARK(5, at, kind, len);
             if (len == 0 || at + len > a->words) { ok = 0; break; }
             const u64 *o = w + at + 1;
+            if (kind != K_SHADOW_SYNC) in_shadow_sync = 0;
             switch (kind) {
             case K_INDIRECT: {
                 if (len != 17) { ok = 0; break; }
@@ -1794,6 +1795,57 @@ static NTSTATUS submit(void *p)
                     pos = chunk_end;
                 }
                 if (ok) at = run_end - len;
+                break;
+            }
+            case K_SHADOW_SYNC: {
+                if (len != 7) { ok = 0; break; }
+                u64 src_h = o[0], src_off = o[1], dst_h = o[2], dst_off = o[3], count = o[4];
+                u64 mode = o[5] & 0xffffffffull;
+                uint32_t w_bits = (uint32_t)(o[5] >> 32);
+                if (!src_h || !dst_h || !count || mode > 1) break;
+                __unsafe_unretained id<MTLComputePipelineState> sp = shadow_sync_pipeline(mode);
+                if (!sp) break;
+                COMPUTE
+                if ((compute_dirty & 1) && !in_shadow_sync) {
+                    fn_c_bar(compute, sel_c_bar, MTLBarrierScopeBuffers);
+                    compute_dirty &= ~1;
+                }
+                __unsafe_unretained id<MTLBuffer> sb = OBJ(src_h);
+                __unsafe_unretained id<MTLBuffer> db = OBJ(dst_h);
+                u64 aligned_off = src_off & ~3ull;
+                uint32_t shift = (uint32_t)(src_off & 3ull);
+                u64 src_need = mode ? (count * 12ull) : count;
+                u64 dst_need = mode ? (count * 16ull) : count;
+                if (aligned_off + shift >= sb.length || dst_off >= db.length || dst_need > db.length - dst_off) break;
+                u64 src_avail = sb.length - (aligned_off + shift);
+                if (src_need > src_avail) {
+                    count = mode ? (src_avail / 12ull) : src_avail;
+                    if (!count) break;
+                }
+                u64 src_len_u64 = sb.length - aligned_off;
+                uint32_t src_len = src_len_u64 > 0xffffffffull ? 0xffffffffu : (uint32_t)src_len_u64;
+                struct shadow_sync_args sa = { (uint32_t)count, w_bits, shift, src_len };
+                u64 sp_key = (u64)(uintptr_t)sp;
+                if (cur_cpipe != sp_key) {
+                    fn_c_pipe(compute, sel_c_pipe, sp);
+                    RESET_COMPUTE_CACHE();
+                    cur_cpipe = sp_key;
+                } else {
+                    cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0;
+                }
+                fn_c_buf(compute, sel_c_buf, sb, (NSUInteger)aligned_off, 0);
+                fn_c_buf(compute, sel_c_buf, db, (NSUInteger)dst_off, 1);
+                fn_c_bytes(compute, sel_c_bytes, &sa, sizeof(sa), 2);
+                if (mode == 0) {
+                    u64 chunks = (count + 15ull) >> 4;
+                    fn_c_disp(compute, sel_c_disp, MTLSizeMake((chunks + 255ull) / 256ull, 1, 1), MTLSizeMake(256, 1, 1));
+                } else {
+                    fn_c_disp(compute, sel_c_disp, MTLSizeMake((count + 63ull) / 64ull, 1, 1), MTLSizeMake(64, 1, 1));
+                }
+                GPROF_TAG(4);
+                compute_dirty |= 3;
+                compute_wrote_since_enc = 1;
+                in_shadow_sync = 1;
                 break;
             }
             case K_SPATIAL_UPSCALE: {

@@ -5137,7 +5137,77 @@ enum {
     K_METALFX_INTERPOLATE = 31, // flags, color, prev_color, depth, motion, ui, output, mv_scale, jitter, dt|near, far|fov, aspect, pad
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
     K_DETILE_UPLOAD = 32, // src_buf, src_off, dst_tex, packed_meta, pitch_blocks, tail_x|tail_y, elem_w|elem_h, row_start, dst_row_bytes, ox, oy, sw, sh
+    K_SHADOW_SYNC = 33, // src_buf, src_off, dst_buf, dst_off, count, mode | (w_bits << 32)
 };
+
+// Compute kernels refreshing shadowed typed-buffer SRVs (`RGB32` widened 12->16B
+// or unaligned `offset % 16 != 0` typed SRVs copied 1:1) directly on the GPU.
+static const char *SHADOW_SYNC_SOURCE =
+    "#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct ShadowSyncArgs { uint count; uint w; uint byte_shift; uint src_len; };\n"
+    "kernel void shadow_copy_bytes(device const uchar *src [[buffer(0)]],\n"
+    "                              device uchar *dst [[buffer(1)]],\n"
+    "                              constant ShadowSyncArgs &p [[buffer(2)]],\n"
+    "                              uint gid [[thread_position_in_grid]]) {\n"
+    "    uint base = gid * 16u;\n"
+    "    if (base + 16u <= p.count && (p.byte_shift == 0u || base + 20u <= p.src_len)) {\n"
+    "        device const uint *src_u32 = (device const uint *)src;\n"
+    "        uint w = gid * 4u;\n"
+    "        uint4 v;\n"
+    "        if (p.byte_shift == 0u) {\n"
+    "            v = uint4(src_u32[w], src_u32[w + 1u], src_u32[w + 2u], src_u32[w + 3u]);\n"
+    "        } else {\n"
+    "            uint sh = p.byte_shift * 8u, rsh = 32u - sh;\n"
+    "            uint s0 = src_u32[w], s1 = src_u32[w + 1u], s2 = src_u32[w + 2u], s3 = src_u32[w + 3u], s4 = src_u32[w + 4u];\n"
+    "            v = uint4((s0 >> sh) | (s1 << rsh), (s1 >> sh) | (s2 << rsh), (s2 >> sh) | (s3 << rsh), (s3 >> sh) | (s4 << rsh));\n"
+    "        }\n"
+    "        device uint4 *dst4 = (device uint4 *)dst;\n"
+    "        if (any(v != dst4[gid])) dst4[gid] = v;\n"
+    "    } else if (base < p.count) {\n"
+    "        uint end = min(base + 16u, p.count);\n"
+    "        for (uint k = base; k < end; k++) {\n"
+    "            uchar b = src[k + p.byte_shift];\n"
+    "            if (dst[k] != b) dst[k] = b;\n"
+    "        }\n"
+    "    }\n"
+    "}\n"
+    "kernel void shadow_widen_rgb32(device const uchar *src [[buffer(0)]],\n"
+    "                               device uint4 *dst [[buffer(1)]],\n"
+    "                               constant ShadowSyncArgs &p [[buffer(2)]],\n"
+    "                               uint i [[thread_position_in_grid]]) {\n"
+    "    if (i >= p.count) return;\n"
+    "    uint off = i * 12u + p.byte_shift;\n"
+    "    uint x, y, z;\n"
+    "    if ((off & 3u) == 0u) {\n"
+    "        device const uint *u = (device const uint *)(src + off);\n"
+    "        x = u[0]; y = u[1]; z = u[2];\n"
+    "    } else {\n"
+    "        x = uint(src[off]) | (uint(src[off + 1u]) << 8) | (uint(src[off + 2u]) << 16) | (uint(src[off + 3u]) << 24);\n"
+    "        y = uint(src[off + 4u]) | (uint(src[off + 5u]) << 8) | (uint(src[off + 6u]) << 16) | (uint(src[off + 7u]) << 24);\n"
+    "        z = uint(src[off + 8u]) | (uint(src[off + 9u]) << 8) | (uint(src[off + 10u]) << 16) | (uint(src[off + 11u]) << 24);\n"
+    "    }\n"
+    "    dst[i] = uint4(x, y, z, p.w);\n"
+    "}\n";
+
+struct shadow_sync_args { uint32_t count, w, byte_shift, src_len; };
+
+static id<MTLComputePipelineState> shadow_sync_pipeline(u64 mode)
+{
+    static id<MTLComputePipelineState> made[2];
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        NSError *e = nil;
+        id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:SHADOW_SYNC_SOURCE] options:nil error:&e];
+        static NSString *names[2] = { @"shadow_copy_bytes", @"shadow_widen_rgb32" };
+        for (int i = 0; i < 2; i++) {
+            id<MTLFunction> f = [l newFunctionWithName:names[i]];
+            if (f) made[i] = [device newComputePipelineStateWithFunction:f error:&e];
+            if (!made[i]) fprintf(stderr, "macbox_metal: shadow_sync[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
+        }
+    });
+    return mode < 2 ? made[mode] : nil;
+}
 
 // Compute kernels for GPU-side console texture detiling (`MACBOX_METAL_GPU_DETILE=1`):
 // reads RDNA2 non-XOR tiled bytes (SW_256B_S/D, SW_4KB_S/D, SW_64KB_S/D, 1..16 BPE,

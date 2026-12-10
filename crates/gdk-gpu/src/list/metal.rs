@@ -165,6 +165,8 @@ pub(crate) struct Segment {
     pub(crate) twin_uses: Vec<TwinUse>,
     /// What its commands name, kept alive until then.
     keep: Vec<Arc<MetalTexture>>,
+    /// Shadowed typed-buffer SRVs synced by `K_SHADOW_SYNC` in this segment, kept alive until GPU completion.
+    keep_shadows: Vec<Arc<crate::descriptor::metal::TypedView>>,
     /// Staging memory of the uploads it records (copy sources brought up
     /// to date), kept until then.
     staging: Vec<crate::metal::texture::Staging>,
@@ -1238,6 +1240,45 @@ impl Recording {
         }
     }
 
+    /// Refreshes any dirty live shadowed typed-buffer SRVs via `K_SHADOW_SYNC`
+    /// right before a render pass opens (hoisted before `K_PASS` to avoid
+    /// mid-pass TBDR splits) or before a compute dispatch.
+    fn sync_dirty_shadows(&mut self) {
+        if !crate::descriptor::metal::has_live_shadow_typed() {
+            return;
+        }
+        let dirty = crate::descriptor::metal::take_dirty_shadow_typed();
+        if dirty.is_empty() {
+            return;
+        }
+        self.flush_compute_wave();
+        let mut emitted = false;
+        for tv in dirty {
+            let Some(sh) = tv.shadow.as_ref() else { continue };
+            let Some(pl) = self.translate_cached(sh.address, sh.src_bytes) else { continue };
+            if (pl.left as u64) < sh.src_bytes {
+                continue;
+            }
+            if !emitted {
+                self.current.stream.barrier_scoped(crate::metal::Stream::BARRIER_SCOPE_BUF_ONLY_BIT);
+                emitted = true;
+            }
+            self.current.stream.shadow_sync(
+                (pl.handle, pl.offset),
+                sh.address,
+                sh.src_bytes,
+                sh.dst_buf,
+                sh.dst_offset,
+                sh.count,
+                sh.widen_w,
+            );
+            self.current.keep_shadows.push(tv);
+        }
+        if emitted {
+            self.current.stream.barrier();
+        }
+    }
+
     /// Flushes any deferred in-wave compute barrier and resets the compute wave
     /// before a non-compute operation or segment close.
     fn flush_compute_wave(&mut self) {
@@ -2214,6 +2255,7 @@ impl Recording {
             colors.clear();
             layers = 1;
         }
+        self.sync_dirty_shadows();
         self.flush_compute_wave();
         self.current.stream.pass(
             &colors,
@@ -3041,9 +3083,15 @@ fn dispatch_with(this: This, asked: [u32; 3], flags: u32) {
             return;
         }
         r.apply_pending_twin_uses();
+        r.sync_dirty_shadows();
         let hflags = r.prepare_compute_dispatch(p, &[]);
         r.current.stream.dispatch_with_flags(p.handle, p.threads, heaps, &args, groups, hflags);
         r.current.stream.fix_bytes(&arg_fixes);
+        if p.compute_access.writes_title_memory {
+            crate::descriptor::metal::mark_shadows_dirty_all();
+        } else if (p.compute_access.uav_write_mask & 1) != 0 {
+            crate::descriptor::metal::mark_shadows_dirty_uav();
+        }
         r.arg_buf = args;
         r.arg_fixes = arg_fixes;
     });
@@ -3227,6 +3275,17 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
             }
         }
         if need_barrier {
+            if crate::descriptor::metal::has_live_shadow_typed() {
+                if global_barrier {
+                    crate::descriptor::metal::mark_shadows_dirty_all();
+                } else {
+                    for &res in &touched {
+                        if let Some((p, n)) = crate::resource::buffer_bytes(res) {
+                            crate::descriptor::metal::mark_shadows_dirty_range(p as u64, n as u64);
+                        }
+                    }
+                }
+            }
             let mut flags = 0u64;
             if !global_barrier && all_textures {
                 flags |= crate::metal::Stream::BARRIER_NO_INDIRECT_BIT
@@ -3606,6 +3665,17 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
             }
         }
         if need_barrier {
+            if crate::descriptor::metal::has_live_shadow_typed() {
+                if global_barrier {
+                    crate::descriptor::metal::mark_shadows_dirty_all();
+                } else {
+                    for &res in &touched {
+                        if let Some((p, n)) = crate::resource::buffer_bytes(res) {
+                            crate::descriptor::metal::mark_shadows_dirty_range(p as u64, n as u64);
+                        }
+                    }
+                }
+            }
             let mut flags = 0u64;
             if !global_barrier && all_textures {
                 flags |= crate::metal::Stream::BARRIER_NO_INDIRECT_BIT
@@ -3940,6 +4010,7 @@ extern "system" fn copy_memory(this: This, dst: u64, src: u64, len: u64, _flags:
         r.current.stream.fix_place(0, 1, src, bytes);
         r.current.stream.fix_place(2, 3, dst, bytes);
         r.current.gpu_writes.push((dst as usize, bytes as usize));
+        crate::descriptor::metal::mark_shadows_dirty_range(dst, bytes);
     });
 }
 
@@ -4024,6 +4095,7 @@ impl Recording {
                 return true;
             }
             self.apply_pending_twin_uses();
+            self.sync_dirty_shadows();
             let mut ind_bufs = [(0u64, 0u64); 2];
             let mut n_ind = 1usize;
             ind_bufs[0] = (records_va, len);
@@ -4036,6 +4108,11 @@ impl Recording {
             self.current.stream.indirect_with_flags(what, at, stride, max, counted, widest, hflags);
             fix_indirect(&mut self.current.stream);
             self.current.stream.fix_bytes(&arg_fixes);
+            if p.compute_access.writes_title_memory {
+                crate::descriptor::metal::mark_shadows_dirty_all();
+            } else if (p.compute_access.uav_write_mask & 1) != 0 {
+                crate::descriptor::metal::mark_shadows_dirty_uav();
+            }
             self.arg_buf = arguments;
             self.arg_fixes = arg_fixes;
             return true;
@@ -4729,6 +4806,7 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             if vals == [0; 4] || (channels == 1 && uniform_byte) {
                 r.current.stream.fill(place.handle, place.offset, avail, byte);
                 r.current.stream.fix_place(0, 1, va, avail);
+                crate::descriptor::metal::mark_shadows_dirty_range(va, avail);
             } else {
                 let dwords = (avail / 4) as u32;
                 if dwords > 0 {
@@ -4741,6 +4819,7 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
                         vals,
                     );
                     r.current.stream.fix_place(1, 2, va, avail);
+                    crate::descriptor::metal::mark_shadows_dirty_range(va, avail);
                 }
             }
             r.current.gpu_writes.push((va as usize, avail as usize));

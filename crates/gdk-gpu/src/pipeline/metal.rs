@@ -48,6 +48,7 @@ pub(crate) struct Raster {
 pub(crate) struct ComputeAccess {
     pub(crate) uav_write_mask: u8,
     pub(crate) read_mask: u8,
+    pub(crate) writes_title_memory: bool,
     pub(crate) unbounded_buf_read: bool,
     pub(crate) unbounded_buf_write: bool,
     pub(crate) unbounded_tex_read: bool,
@@ -58,6 +59,7 @@ impl ComputeAccess {
     const CONSERVATIVE: Self = Self {
         uav_write_mask: 3,
         read_mask: 3,
+        writes_title_memory: true,
         unbounded_buf_read: true,
         unbounded_buf_write: true,
         unbounded_tex_read: true,
@@ -79,6 +81,7 @@ impl ComputeAccess {
         let mut out = Self {
             uav_write_mask: 0,
             read_mask: 0,
+            writes_title_memory: t.host.writes_title_memory,
             unbounded_buf_read: false,
             unbounded_buf_write: false,
             unbounded_tex_read: false,

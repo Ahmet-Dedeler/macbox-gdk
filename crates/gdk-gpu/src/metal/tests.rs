@@ -3451,3 +3451,60 @@ fn gpu_detile_paged_multi_wrap_matches_cpu_bit_for_bit() {
         drop(pt_mem);
     }
 }
+
+#[test]
+fn shadow_sync_copy_unaligned_and_widen_rgb32_on_gpu() {
+    let Some(m) = bridge("shadow_sync_copy_unaligned_and_widen_rgb32_on_gpu") else { return };
+    let src_mem = Memory::new(4096);
+    for (i, b) in src_mem.bytes().iter_mut().enumerate() {
+        *b = (i.wrapping_mul(37).wrapping_add(11) & 0xff) as u8;
+    }
+    let src_w = m.wrap(src_mem.at, src_mem.len).expect("wrap src");
+
+    // 1) Unaligned byte copies into non-zero slab offsets (`dst_off`), including non-4B shifts and tails.
+    let dst_copy = m.new_buffer(4096).expect("dst copy buf");
+    // SAFETY: `dst_copy.cpu` points to 4096 bytes of shared buffer memory.
+    let dst_copy_bytes = unsafe { std::slice::from_raw_parts_mut(dst_copy.cpu as *mut u8, 4096) };
+    dst_copy_bytes.fill(0xAA);
+    let cases = [(0u64, 0u64, 73u64), (1, 256, 95), (3, 512, 131), (6, 1024, 64)];
+    let mut s = Stream::default();
+    for &(soff, doff, count) in &cases {
+        s.shadow_sync((src_w.handle, soff), 0, 0, dst_copy.handle, doff, count, None);
+    }
+    let ser = m.submit(&mut s).expect("submit shadow copy");
+    assert!(m.wait(ser, Duration::from_secs(2)) >= ser);
+    assert_eq!(m.errors(), 0);
+    for &(soff, doff, count) in &cases {
+        let got = &dst_copy_bytes[doff as usize..(doff + count) as usize];
+        let want = &src_mem.bytes()[soff as usize..(soff + count) as usize];
+        assert_eq!(got, want, "shadow_copy_bytes mismatch for soff={soff} doff={doff} count={count}");
+        assert_eq!(dst_copy_bytes[(doff + count) as usize], 0xAA, "shadow_copy_bytes overwrote past end");
+    }
+
+    // 2) RGB32 -> RGBA32 widening (12B -> 16B with custom `.w`) into a non-zero slab offset.
+    let dst_widen = m.new_buffer(4096).expect("dst widen buf");
+    let count = 17u64;
+    let w_bits = 1.0f32.to_bits();
+    let dst_off = 256u64;
+    let src_off = 5u64; // deliberately unaligned!
+    let mut s2 = Stream::default();
+    s2.shadow_sync((src_w.handle, src_off), 0, 0, dst_widen.handle, dst_off, count, Some(w_bits));
+    let ser2 = m.submit(&mut s2).expect("submit shadow widen");
+    assert!(m.wait(ser2, Duration::from_secs(2)) >= ser2);
+    assert_eq!(m.errors(), 0);
+    // SAFETY: `dst_widen.cpu` points to 4096 bytes of shared buffer memory.
+    let got_u32 = unsafe {
+        std::slice::from_raw_parts((dst_widen.cpu as *const u8).add(dst_off as usize).cast::<u32>(), (count * 4) as usize)
+    };
+    for i in 0..count as usize {
+        let base = src_off as usize + i * 12;
+        let x = u32::from_le_bytes(src_mem.bytes()[base..base + 4].try_into().unwrap());
+        let y = u32::from_le_bytes(src_mem.bytes()[base + 4..base + 8].try_into().unwrap());
+        let z = u32::from_le_bytes(src_mem.bytes()[base + 8..base + 12].try_into().unwrap());
+        assert_eq!(&got_u32[i * 4..i * 4 + 4], &[x, y, z, w_bits], "rgb32 widen mismatch at elem {i}");
+    }
+
+    m.release(dst_widen.handle);
+    m.release(dst_copy.handle);
+    m.release(src_w.handle);
+}
