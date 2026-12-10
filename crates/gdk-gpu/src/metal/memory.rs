@@ -656,20 +656,28 @@ pub(crate) fn resolve_root_view(va: u64) -> (super::Handle, u64, u64, u64, Optio
 /// aligned window, stopping at any unmapped gap) and ensures the span has a
 /// heap pair slot (`Place::id`).
 pub(crate) fn translate_root_view(va: u64) -> Option<Place> {
-    const CHUNK: u64 = 16 << 20;
-    const MAX_BUF: u64 = 32 << 20;
+    static CHUNK_MB: OnceLock<u64> = OnceLock::new();
+    let chunk_mb = *CHUNK_MB.get_or_init(|| {
+        std::env::var("MACBOX_ROOT_VIEW_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&m| m >= 16 && m <= 512 && m.is_power_of_two())
+            .unwrap_or(16)
+    });
+    let chunk: u64 = chunk_mb << 20;
+    let max_buf: u64 = chunk << 1;
     let buf = crate::shadow::buffer_holding(va, 1);
     let (lo_limit, hi_limit) = match buf {
-        Some((start, len)) if len <= MAX_BUF => (start as usize, start.saturating_add(len) as usize),
+        Some((start, len)) if len <= max_buf => (start as usize, start.saturating_add(len) as usize),
         Some((start, len)) => {
             let end = start.saturating_add(len);
-            let lo = (va & !(CHUNK - 1)).max(start);
-            let hi = lo.saturating_add(2 * CHUNK).min(end);
+            let lo = (va & !(chunk - 1)).max(start);
+            let hi = lo.saturating_add(2 * chunk).min(end);
             (lo as usize, hi as usize)
         }
         None => {
-            let lo = va & !(CHUNK - 1);
-            (lo as usize, lo.saturating_add(2 * CHUNK) as usize)
+            let lo = va & !(chunk - 1);
+            (lo as usize, lo.saturating_add(2 * chunk) as usize)
         }
     };
     let va_u = va as usize;
