@@ -413,6 +413,27 @@ fn load_compute_override(
     None
 }
 
+/// Whether compute pipelines log the id the bridge's GPU profiler gives
+/// them in `gpu_hot/frame` (`MACBOX_METAL_STATS=2` and up, where the bridge
+/// records it), so a hot pipeline can be traced to its shader.
+fn profile_ids_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("MACBOX_METAL_STATS").is_ok_and(|v| v.trim().parse::<u32>().is_ok_and(|l| l >= 2)))
+}
+
+/// The bridge's per-pipeline profiler id of a container: FNV-1a over its
+/// first 4096 bytes, mixed with its length (`gprof_note_cpipe` in
+/// `tools/macos/metal-bridge.sh`), low 32 bits as `gpu_hot` prints it.
+fn profile_id(container: &[u8]) -> u32 {
+    let mut h: u64 = 14_695_981_039_346_656_037;
+    for &b in container.iter().take(4096) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(1_099_511_628_211);
+    }
+    h ^= (container.len() as u64).wrapping_mul(1_099_511_628_211);
+    h as u32
+}
+
 fn direct_msl_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("MACBOX_METAL_DIRECT_MSL").is_ok_and(|v| v == "1"))
@@ -672,7 +693,16 @@ impl MetalPipeline {
             };
             let built = match external.or(direct) {
                 Some(p) => Ok(p),
-                None => m.compute_pipeline(&c, checked),
+                None => {
+                    if profile_ids_on() {
+                        tracing::info!(
+                            profile_id = format_args!("{:08x}", profile_id(&c)),
+                            shader = %cs.hash,
+                            "metal: compute pipeline profile id (the id gpu_hot/frame lists)"
+                        );
+                    }
+                    m.compute_pipeline(&c, checked)
+                }
             };
             return match built {
                 Ok(p) => Some(count_made(0, MetalPipeline {
@@ -794,6 +824,15 @@ fn count_made(kind: usize, p: MetalPipeline) -> MetalPipeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The id must be the bridge's: FNV-1a over at most the first 4096
+    /// bytes, then the length mixed in.
+    #[test]
+    fn the_profile_id_is_the_bridges() {
+        assert_eq!(profile_id(b"DXBC"), 0x71e4_cd92);
+        let long: Vec<u8> = (0..20).flat_map(|_| 0..=255u8).collect();
+        assert_eq!(profile_id(&long), 0x89f2_af25, "past 4096 bytes only the length counts");
+    }
 
     #[test]
     fn d3d12_render_state_values_become_metals() {

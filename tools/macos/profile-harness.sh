@@ -40,6 +40,8 @@ def parse_run_log(path):
         "res_churn": [],
         "gpu_hot_comp": defaultdict(list),
         "gpu_hot_rend": defaultdict(list),
+        # profile id (as gpu_hot prints it) -> shader hashes logged by gdk-gpu
+        "profile_shaders": defaultdict(set),
         "cpu_breakdowns": [],
         "mem_breakdowns": [],
         "long_frames": [],
@@ -123,6 +125,12 @@ def parse_run_log(path):
                     data["stats_frame"].append(rec)
             elif "macbox_metal: residency churn" in line:
                 data["res_churn"].append(line)
+            elif "compute pipeline profile id" in line:
+                # gdk-gpu logs `profile_id=<8 hex> shader=<hash>` for every compute pipeline it
+                # builds at MACBOX_METAL_STATS>=2: the same id the bridge prints in gpu_hot.
+                m = re.search(r"profile_id=([0-9a-f]{8})\b.*?shader=([^\s,]+)", line)
+                if m:
+                    data["profile_shaders"][m.group(1)].add(m.group(2))
             elif "macbox_metal: gpu_hot/frame" in line:
                 # The bridge prints `gpu_hot/frame (uniq_c=.. sum_c=..ms drop=..): comp=[..]` with
                 # `<hash>(<tx>x<ty>x<tz>,<dxil>B):<ms>ms(<encs>e/<disps>d)` per pipeline, or
@@ -278,10 +286,13 @@ def main():
             key=lambda kv: mean([v[0] for v in kv[1]]),
             reverse=True,
         )[:15]
-        lines.append("| Pipeline | Avg ms/frame | Max ms/frame | Avg encs/frame | Meta |")
-        lines.append("|---|---:|---:|---:|---|")
+        lines.append("| Pipeline | Shader | Avg ms/frame | Max ms/frame | Avg encs/frame | Meta |")
+        lines.append("|---|---|---:|---:|---:|---|")
         for name, vals in ranked:
-            lines.append(f"| `{name}` | {fmt(mean([v[0] for v in vals]))} | {fmt(max(v[0] for v in vals))} | {fmt(mean([v[1] for v in vals]), 1)} | {vals[-1][2]} |")
+            shaders = sorted(run["profile_shaders"].get(name, ()))
+            # Several shaders can share an id only by FNV collision or an identical container prefix.
+            shader = ", ".join(f"`{h}`" for h in shaders) if shaders else "-"
+            lines.append(f"| `{name}` | {shader} | {fmt(mean([v[0] for v in vals]))} | {fmt(max(v[0] for v in vals))} | {fmt(mean([v[1] for v in vals]), 1)} | {vals[-1][2]} |")
     else:
         lines.append("- No `gpu_hot/frame` compute entries captured.")
     lines.append("")
