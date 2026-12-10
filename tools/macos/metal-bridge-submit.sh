@@ -39,6 +39,10 @@ static NTSTATUS submit(void *p)
         u64 *clamped_at = NULL, *rect_offs = NULL;
         int saved_rfence_armed = rfence_armed;
         int saved_render_barrier = render_barrier_pending;
+        int detile_used_slots[16];
+        int detile_used_n = 0;
+        int detile_jobs_used_slots[16];
+        int detile_jobs_used_n = 0;
 #define DBG_MARK(st, pos, knd, ln) do { \
             dbg_step = (st); dbg_at = (pos); dbg_kind = (knd); dbg_len = (ln); \
             a->bad = (pos); \
@@ -433,10 +437,6 @@ static NTSTATUS submit(void *p)
             }
         }
         NSMutableArray<id<MTLBuffer>> *detile_keep = nil;
-        int detile_used_slots[16];
-        int detile_used_n = 0;
-        int detile_jobs_used_slots[16];
-        int detile_jobs_used_n = 0;
         u64 detile_done_serial = 0;
         int detile_done_loaded = 0;
         u64 at = 0;
