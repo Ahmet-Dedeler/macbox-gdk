@@ -3372,6 +3372,28 @@ const _: () = assert!(std::mem::size_of::<GlobalBarrier>() == 16);
 const _: () = assert!(std::mem::size_of::<TextureBarrier>() == 64);
 const _: () = assert!(std::mem::size_of::<BufferBarrier>() == 40);
 
+// D3D12_BARRIER_SYNC bitmasks for Enhanced Barriers (`barrier_groups`).
+// Includes ALL_SHADING (0x1000) across compute/render/pre-fragment scopes,
+// plus CLEAR_UAV (0x8000) and BUILD_RTAS (0x80_0000) on compute.
+const BARRIER_SYNC_COMPUTE: u32 = 0x1
+    | 0x80
+    | 0x100
+    | 0x200
+    | 0x800
+    | 0x1000
+    | 0x2000
+    | 0x4000
+    | 0x8000
+    | 0x80_0000
+    | 0x0100_0000
+    | 0x0200_0000
+    | 0x0400_0000
+    | 0x0800_0000;
+const BARRIER_SYNC_RENDER: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400 | 0x800 | 0x1000 | 0x2000;
+// Sync scopes that can consume in pre-Fragment stages (ALL, DRAW, IA, VS/MS,
+// RESOLVE, EXECUTE_INDIRECT, ALL_SHADING, NON_PIXEL_SHADING).
+const BARRIER_SYNC_RENDER_PRE_FRAG: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x400 | 0x800 | 0x1000 | 0x2000;
+
 extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8) {
     if count == 0 || groups_ptr.is_null() {
         barrier(this, 0, std::ptr::null());
@@ -3383,12 +3405,9 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
     const ACCESS_UAV: u32 = 0x10;
     const ACCESS_NO_ACCESS: u32 = 0x8000_0000;
     const ACCESS_READ_ONLY: u32 = 0x1 | 0x2 | 0x4 | 0x40 | 0x80 | 0x200 | 0x800 | 0x2000 | ACCESS_NO_ACCESS;
-    const SYNC_COMPUTE: u32 =
-        0x1 | 0x80 | 0x100 | 0x200 | 0x800 | 0x2000 | 0x4000 | 0x0100_0000 | 0x0200_0000 | 0x0400_0000 | 0x0800_0000;
-    const SYNC_RENDER: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x400 | 0x800 | 0x2000;
-    // Sync scopes that can consume in pre-Fragment stages (ALL, DRAW, IA, VS/MS,
-    // RESOLVE, EXECUTE_INDIRECT, ALL_SHADING).
-    const SYNC_RENDER_PRE_FRAG: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x400 | 0x800 | 0x2000;
+    const SYNC_COMPUTE: u32 = BARRIER_SYNC_COMPUTE;
+    const SYNC_RENDER: u32 = BARRIER_SYNC_RENDER;
+    const SYNC_RENDER_PRE_FRAG: u32 = BARRIER_SYNC_RENDER_PRE_FRAG;
     let pure_read = |a: u32| a != 0 && (a & !ACCESS_READ_ONLY) == 0;
 
     let mut need_barrier = false;
@@ -5316,5 +5335,25 @@ mod tests {
             }
         }
         assert_eq!(integer_channel_bits(mtl::RGB10A2_UINT), [10, 10, 10, 2]);
+    }
+
+    #[test]
+    fn enhanced_barrier_sync_masks_include_all_shading_clear_uav_and_build_rtas() {
+        const ALL_SHADING: u32 = 0x1000;
+        const NON_PIXEL_SHADING: u32 = 0x2000;
+        const CLEAR_UAV: u32 = 0x8000;
+        const BUILD_RTAS: u32 = 0x80_0000;
+        const PIXEL_SHADING: u32 = 0x10;
+        const RENDER_TARGET: u32 = 0x40;
+
+        assert_ne!(BARRIER_SYNC_COMPUTE & ALL_SHADING, 0);
+        assert_ne!(BARRIER_SYNC_COMPUTE & NON_PIXEL_SHADING, 0);
+        assert_ne!(BARRIER_SYNC_COMPUTE & CLEAR_UAV, 0);
+        assert_ne!(BARRIER_SYNC_COMPUTE & BUILD_RTAS, 0);
+        assert_ne!(BARRIER_SYNC_RENDER & ALL_SHADING, 0);
+        assert_ne!(BARRIER_SYNC_RENDER_PRE_FRAG & ALL_SHADING, 0);
+        assert_ne!(BARRIER_SYNC_RENDER_PRE_FRAG & NON_PIXEL_SHADING, 0);
+        assert_eq!(BARRIER_SYNC_RENDER_PRE_FRAG & PIXEL_SHADING, 0);
+        assert_eq!(BARRIER_SYNC_RENDER_PRE_FRAG & RENDER_TARGET, 0);
     }
 }

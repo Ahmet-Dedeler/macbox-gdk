@@ -1085,7 +1085,14 @@ static NTSTATUS submit(void *p)
                     da.slice = dp[1] >> 16 & 0xffff;
                     da.loadAction = loads[(dp[2] & 0xff) % 3];
                     da.storeAction = stores[(dp[2] >> 8 & 0xff) % 2];
-                    da.clearDepth = as_float(dp[3]);
+                    double cd = as_float(dp[3]);
+                    if (da.texture.pixelFormat == MTLPixelFormatDepth16Unorm && cd > 0.0 && cd < 1.0) {
+                        // Snap with a quarter-unit margin so midpoint clears (e.g. 0.5 -> 32768)
+                        // match shader D16 unorm quantization on Apple GPUs.
+                        cd = (floor(cd * 65535.0 + 0.5) + 0.25) / 65535.0;
+                        if (cd > 1.0) cd = 1.0;
+                    }
+                    da.clearDepth = cd;
                 }
                 if (st[0]) {
                     __unsafe_unretained MTLRenderPassStencilAttachmentDescriptor *sa = pass.stencilAttachment;
@@ -1174,13 +1181,13 @@ static NTSTATUS submit(void *p)
             }
             case K_END_PASS:
                 if (merge_passes && render && has_cur_pass && at + len < a->words) {
-                    // Peek past intervening K_BARRIER words (e.g. segment joins or
-                    // non-target transitions) so consecutive same-target render passes
-                    // stay in one Metal tile-memory encoder.
+                    // Peek past intervening non-render K_BARRIER words so consecutive
+                    // same-target render passes stay in one Metal tile-memory encoder,
+                    // while explicit target/render barriers still flush tile memory.
                     u64 peek = at + len;
                     while (peek < a->words) {
                         u64 ph = w[peek], pl = (ph >> 16) & 0xffff, pk = ph & 0xffff;
-                        if (pk == K_BARRIER && pl > 0 && peek + pl <= a->words) {
+                        if (pk == K_BARRIER && (ph & K_BARRIER_NO_RENDER) != 0 && pl > 0 && peek + pl <= a->words) {
                             peek += pl;
                         } else {
                             break;
@@ -1905,6 +1912,9 @@ static NTSTATUS submit(void *p)
                             if (snap_d && snap_m) {
                                 float smv_sx = (isfinite(mvx) ? mvx : 1.0f) * env_mv_sign_x;
                                 float smv_sy = (isfinite(mvy) ? mvy : 1.0f) * env_mv_sign_y;
+                                uint32_t qx, rx, qy, ry;
+                                fg_snap_ratio((uint32_t)sw, (uint32_t)dw, &qx, &rx);
+                                fg_snap_ratio((uint32_t)sh, (uint32_t)dh, &qy, &ry);
                                 struct fg_snap_args sa = {
                                     (uint32_t)dw,
                                     (uint32_t)dh,
@@ -1914,6 +1924,7 @@ static NTSTATUS submit(void *p)
                                     fg_mv_scale_custom ? fg_mv_sy : smv_sy,
                                     (uflags & 0x8ull) != 0 ? 1u : 0u,
                                     0u,
+                                    qx, rx, qy, ry,
                                 };
                                 ERR_AUX_COMPUTE("aux:fg-snap");
                                 COMPUTE
@@ -2104,6 +2115,7 @@ static NTSTATUS submit(void *p)
                                         isfinite(cmd_mv_sy) ? cmd_mv_sy : 1.0f,
                                         depth_rev ? 1u : 0u,
                                         0u,
+                                        1u, 0u, 1u, 0u,
                                     };
                                     ERR_AUX_COMPUTE("aux:fg-cmd-snap");
                                     COMPUTE
@@ -2940,7 +2952,10 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         hd.storageMode = MTLStorageModePrivate;
         hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
         hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-        hd.size = sa.size > heap_bytes ? sa.size : heap_bytes;
+        NSUInteger req_sz = sa.size > heap_bytes ? sa.size : heap_bytes;
+        // Under Rosetta 2, round MTLHeap.size up to a 16 KiB multiple to match
+        // Apple Silicon physical page granularity.
+        hd.size = (req_sz + 16383ull) & ~16383ull;
         id<MTLHeap> h = [device newHeapWithDescriptor:hd];
         if (h) {
             make_resident(h);
@@ -2968,6 +2983,20 @@ static int format_supports_shader_atomic(MTLPixelFormat fmt)
     if (fmt == MTLPixelFormatR32Uint || fmt == MTLPixelFormatR32Sint) return 1;
     if (gpu_family >= 1009 && (fmt == MTLPixelFormatRG32Uint || fmt == MTLPixelFormatRG32Sint)) return 1;
     return 0;
+}
+
+static inline int is_depth_stencil_format(MTLPixelFormat fmt)
+{
+    switch (fmt) {
+    case MTLPixelFormatDepth16Unorm:
+    case MTLPixelFormatDepth32Float:
+    case MTLPixelFormatStencil8:
+    case MTLPixelFormatDepth32Float_Stencil8:
+    case MTLPixelFormatX32_Stencil8:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 static NTSTATUS make_texture(void *p)
@@ -3000,7 +3029,9 @@ static NTSTATUS make_texture(void *p)
         d.hazardTrackingMode = MTLHazardTrackingModeUntracked;
         id<MTLTexture> t = nil;
         int pooled = 0;
-        if (a->storage == MTLStorageModePrivate) {
+        // Keep persistent depth/stencil textures on dedicated device allocations
+        // rather than MTLHeap pools to avoid Metal driver stability issues.
+        if (a->storage == MTLStorageModePrivate && !is_depth_stencil_format(d.pixelFormat)) {
             t = alloc_private_texture(d);
             pooled = (t != nil);
         }
