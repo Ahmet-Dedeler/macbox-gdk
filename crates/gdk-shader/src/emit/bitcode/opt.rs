@@ -234,6 +234,20 @@ pub(super) fn effect(f: &Func) -> Effect {
     }
 }
 
+/// Whether a pure call is safe to execute speculatively outside a guarded
+/// branch (`b != h` in a loop). Excludes descriptor-table / handle / CBV /
+/// resource-size calls that may fault or read out-of-bounds if a loop-body
+/// condition prevented them from running.
+fn speculatable_call(f: &Func) -> bool {
+    if f.attr != Some(Attr::ReadNone) {
+        return false;
+    }
+    let name = f.name.strip_prefix("dx.op.").unwrap_or(&f.name);
+    !name.starts_with("createHandle")
+        && !name.starts_with("annotateHandle")
+        && !name.starts_with("loadInput")
+}
+
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
@@ -920,10 +934,10 @@ impl Module {
                             && (b == h
                                 || match self.insts[i as usize].op {
                                     Op::Bin(Bin::UDiv | Bin::URem | Bin::SDiv, ..) | Op::Load(..) => false,
-                                    // `effects[f] == Effect::Pure` covers `Attr::ReadNone` intrinsics
-                                    // (handle creation, math, threadId) plus `cbufferLoadLegacy` and
-                                    // `getDimensions` — none of which can trap or read guarded tables.
-                                    Op::Call(f, _) => effects[f as usize] == Effect::Pure,
+                                    // Only speculatively hoist pure `Attr::ReadNone` ALU/ID intrinsics;
+                                    // `cbufferLoadLegacy`, `getDimensions`, and `createHandle*` can read
+                                    // invalid/out-of-bounds descriptors if hoisted out of a guarded branch.
+                                    Op::Call(f, _) => speculatable_call(&self.funcs[f as usize]),
                                     _ => true,
                                 });
                         if safe_to_hoist {
@@ -2428,5 +2442,63 @@ mod tests {
             .filter(|&&i| matches!(m.insts[i as usize].op, Op::Cmp(..)))
             .count();
         assert_eq!(cmps, 0, "expected (x & 255) <u 256 to fold away");
+    }
+
+    #[test]
+    fn licm_does_not_speculatively_hoist_handle_or_cbuffer_calls() {
+        let Kit {
+            mut m,
+            b: entry,
+            pure: alu,
+            reads,
+            writes: sink,
+        } = kit();
+        let i32t = m.int(32);
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(fty);
+        let handle = m.function("dx.op.createHandleFromHeap", fty, Some(Attr::ReadNone), false);
+        let cbv = m.function("dx.op.cbufferLoadLegacy.i32", fty, Some(Attr::ReadOnly), false);
+        let dims = m.function("dx.op.getDimensions", fty, Some(Attr::ReadOnly), false);
+
+        let (hdr, guarded, latch, exit) = (m.new_block(), m.new_block(), m.new_block(), m.new_block());
+        let (z, one, two) = (m.i32(0), m.i32(1), m.i32(2));
+        let idx = m.call(entry, reads, vec![z, one]);
+        m.terminate(entry, Term::Br(hdr));
+
+        let valid = m.cmp(hdr, pred::IULT, idx, two);
+        m.terminate(hdr, Term::CondBr(valid, guarded, latch));
+
+        // Guarded conditional block (`b != h`): only pure ALU may hoist out of the loop.
+        let v_alu = m.call(guarded, alu, vec![idx, one]);
+        let v_handle = m.call(guarded, handle, vec![idx, z]);
+        let v_cbv = m.call(guarded, cbv, vec![idx, z]);
+        let v_dims = m.call(guarded, dims, vec![idx, z]);
+        let s1 = m.bin(guarded, Bin::Add, v_alu, v_handle);
+        let s2 = m.bin(guarded, Bin::Add, v_cbv, v_dims);
+        let sum = m.bin(guarded, Bin::Add, s1, s2);
+        m.call(guarded, sink, vec![sum, z]);
+        m.terminate(guarded, Term::Br(latch));
+
+        let count = m.call(latch, reads, vec![one, one]);
+        let repeat = m.cmp(latch, pred::NE, count, z);
+        m.terminate(latch, Term::CondBr(repeat, hdr, exit));
+        m.terminate(exit, Term::Ret);
+
+        m.optimise(REUSE);
+
+        let (V::Inst(i_alu), V::Inst(i_handle), V::Inst(i_cbv), V::Inst(i_dims)) =
+            (v_alu, v_handle, v_cbv, v_dims)
+        else {
+            unreachable!()
+        };
+        assert!(m.blocks[entry].body.contains(&i_alu), "pure ALU intrinsic should hoist");
+        assert!(!m.blocks[entry].body.contains(&i_handle), "createHandleFromHeap must not speculatively hoist");
+        assert!(!m.blocks[entry].body.contains(&i_cbv), "cbufferLoadLegacy must not speculatively hoist");
+        assert!(!m.blocks[entry].body.contains(&i_dims), "getDimensions must not speculatively hoist");
+        assert!(
+            m.blocks[guarded].body.contains(&i_handle)
+                && m.blocks[guarded].body.contains(&i_cbv)
+                && m.blocks[guarded].body.contains(&i_dims)
+        );
     }
 }
