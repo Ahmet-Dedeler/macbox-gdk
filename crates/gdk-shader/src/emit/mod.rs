@@ -271,6 +271,18 @@ mod bvh_tests;
 mod container;
 mod rayquery_match;
 pub(crate) mod sites;
+
+/// Returns a per-shader cache discriminator when hardware `RayQuery`
+/// substitution is active and `container` matches a listed RT shader, so
+/// toggling HW RT never invalidates cached non-RT shaders.
+pub fn hw_rt_cache_tag(container: &[u8]) -> Option<[u8; 9]> {
+    if !sites::enabled() || !sites::matches_container(container) {
+        return None;
+    }
+    let mode = u8::from(sites::all_sites_enabled()) | (u8::from(sites::candidates_enabled()) << 1);
+    let mask = sites::shader_mask().to_le_bytes();
+    Some([mode, mask[0], mask[1], mask[2], mask[3], mask[4], mask[5], mask[6], mask[7]])
+}
 #[cfg(test)]
 mod code_table_tests;
 /// A translated pipeline's root signature as data, and its `RTS0` form.

@@ -657,24 +657,9 @@ pub(crate) fn translation_build(options: gdk_shader::emit::Options) -> &'static 
     } else {
         key
     };
-    let key = {
-        let env_on = |k: &str| {
-            std::env::var(k)
-                .ok()
-                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
-        };
-        if env_on("MACBOX_METAL_HW_RT") && env_on("MACBOX_METAL_HW_RT_SHADERS") {
-            let mut h = blake3::Hasher::new();
-            h.update(&key);
-            h.update(b"hw rt shaders");
-            let mode = u8::from(env_on("MACBOX_METAL_HW_RT_ALL"))
-                | (u8::from(env_on("MACBOX_METAL_HW_RT_CANDIDATES")) << 1);
-            h.update(&[mode]);
-            *h.finalize().as_bytes()
-        } else {
-            key
-        }
-    };
+    // HW-RT mode is folded per-shader in `cached()` only for containers that
+    // match `sites::matches_container`, so toggling HW RT never invalidates
+    // the other ~4,000 cached non-RT shaders.
     // And pairing tried before half-local reads (`MACBOX_PAIRED_FIRST=1`).
     let key = if paired_first(options) {
         let mut h = blake3::Hasher::new();
@@ -1014,13 +999,25 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     }
 }
 
+fn hw_rt_shader_build_key(build: &[u8; 32], container: &[u8]) -> [u8; 32] {
+    let Some(tag) = gdk_shader::emit::hw_rt_cache_tag(container) else {
+        return *build;
+    };
+    let mut h = blake3::Hasher::new();
+    h.update(build);
+    h.update(b"hw rt shaders v2");
+    h.update(&tag);
+    *h.finalize().as_bytes()
+}
+
 fn cached(
     cache: &Cache,
     build: &[u8; 32],
     container: &[u8],
     translate: impl Fn(&[u8]) -> Result<HostShader, String> + Send + Sync,
 ) -> (Result<HostShader, String>, bool) {
-    let input = [&build[..], container].concat();
+    let eff_build = hw_rt_shader_build_key(build, container);
+    let input = [&eff_build[..], container].concat();
     let converter = Translate {
         translate,
         ran: AtomicBool::new(false),

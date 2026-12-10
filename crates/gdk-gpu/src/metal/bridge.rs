@@ -136,7 +136,38 @@ pub(crate) struct RtGeomDesc {
     pub(crate) index_type: u64,
     pub(crate) transform_buf: u64,
     pub(crate) transform_offset: u64,
+    /// Bit 0: opaque; bit 1: `NO_DUPLICATE_ANYHIT_INVOCATION`.
     pub(crate) opaque: u64,
+    /// `0` = Float3, `1` = Half3, `2` = Short3Normalized, `3` = UShort3Normalized,
+    /// `4` = Float2, `5` = Half2, `6` = Short2Normalized, `7` = UShort2Normalized.
+    pub(crate) vertex_format: u64,
+}
+
+/// One BLAS build/refit job for `RtBuild` `kind == 4` (batched BLAS build).
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct RtBlasJob {
+    pub(crate) geoms_ptr: u64,
+    pub(crate) geom_count: u64,
+    /// Bit 1: allow_refit; bit 2: do_refit existing `handle`.
+    pub(crate) flags: u64,
+    pub(crate) handle: u64,
+    pub(crate) gpu_resource_id: u64,
+    pub(crate) as_size: u64,
+    pub(crate) ok: u64,
+}
+
+/// One BLAS compaction copy job for `RtBuild` `kind == 3`.
+#[allow(dead_code)]
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug)]
+pub(crate) struct RtCompactJob {
+    pub(crate) src_handle: u64,
+    pub(crate) compact_size: u64,
+    pub(crate) dst_handle: u64,
+    pub(crate) gpu_resource_id: u64,
+    pub(crate) ok: u64,
 }
 
 /// Hardware raytracing acceleration structure prebuild query (`rt_prebuild`).

@@ -717,6 +717,14 @@ fn paired_exact(
     if n == 0 {
         return None;
     }
+    // Paired two-lanes-per-thread lowering does not duplicate synthetic
+    // hardware RayQuery handles across halves; fall back to `halves_local`.
+    if p.blocks
+        .iter()
+        .any(|b| b.insts.iter().any(|i| super::sites::Synthetic::of(&i.machine).is_some()))
+    {
+        return None;
+    }
 
     let mut reachable = vec![false; n];
     let mut stack = vec![0usize];

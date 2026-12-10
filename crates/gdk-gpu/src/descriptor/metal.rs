@@ -183,6 +183,9 @@ struct SlotMeta {
     /// Non-empty `(va, len)` if this slot holds a writable buffer UAV, used to
     /// gate GPU `ShadowTyped` invalidation to shadows overlapping live UAVs.
     buf_uav: Option<(u64, u64)>,
+    /// Title virtual address of a dim-11 hardware RT acceleration structure SRV
+    /// mirrored in this slot so TLAS header rebuilds update live slots in place.
+    rtas_va: u64,
 }
 
 /// Direct-indexed sharded cache of resolved wrap-independent Metal descriptor
@@ -562,6 +565,8 @@ pub(crate) struct MetalHeap {
     uav_buf_bits: Box<[AtomicU64]>,
     /// Slots with entries the GPU has yet to write ([`MetalHeap::set`]).
     late_bits: Box<[AtomicU64]>,
+    /// Lock-free bitset mirroring dim-11 RTAS SRV slots registered in [`RTAS_SLOTS`].
+    rtas_bits: Box<[AtomicU64]>,
 }
 
 // SAFETY: the entries are plain memory written slot by slot; the handle is a
@@ -640,6 +645,7 @@ impl MetalHeap {
             uav_buf_slots: RwLock::new(HashMap::default()),
             uav_buf_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
             late_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
+            rtas_bits: (0..(count as usize).div_ceil(64)).map(|_| AtomicU64::new(0)).collect(),
         };
         if !sampler {
             // The null views shaders read where a slot holds no buffer view:
@@ -764,6 +770,39 @@ impl MetalHeap {
             }
         }
         drop(old);
+    }
+
+    #[inline]
+    fn set_rtas_slot(&self, index: u32, title_va: u64) {
+        let idx_u = index as usize;
+        let bit = 1u64 << (idx_u & 63);
+        if title_va != 0 {
+            self.rtas_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
+            let heap = self as *const MetalHeap as usize;
+            let mut st = rtas_slots().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = st.by_slot.insert((heap, index), title_va)
+                && prev != title_va
+                && let Some(set) = st.by_va.get_mut(&prev)
+            {
+                set.remove(&(heap, index));
+                if set.is_empty() {
+                    st.by_va.remove(&prev);
+                }
+            }
+            st.by_va.entry(title_va).or_default().insert((heap, index));
+        } else if (self.rtas_bits[idx_u >> 6].load(Ordering::Relaxed) & bit) != 0 {
+            self.rtas_bits[idx_u >> 6].fetch_and(!bit, Ordering::Release);
+            let heap = self as *const MetalHeap as usize;
+            let mut st = rtas_slots().lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = st.by_slot.remove(&(heap, index))
+                && let Some(set) = st.by_va.get_mut(&prev)
+            {
+                set.remove(&(heap, index));
+                if set.is_empty() {
+                    st.by_va.remove(&prev);
+                }
+            }
+        }
     }
 
     #[inline]
@@ -1421,6 +1460,7 @@ impl MetalHeap {
         }
         self.set_typed_slot(index, None);
         self.set_uav_buf_slot(index, None);
+        self.set_rtas_slot(index, 0);
         self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
         self.slot_buf_va[idx_u].store(0, Ordering::Relaxed);
         self.slot_wraps[idx_u].store(0, Ordering::Relaxed);
@@ -1504,6 +1544,7 @@ impl MetalHeap {
         }
         self.set_typed_slot(index, None);
         self.set_uav_buf_slot(index, (unordered && va != 0 && size != 0).then_some((va, size)));
+        self.set_rtas_slot(index, 0);
         self.slot_tex_root[idx_u].store(0, Ordering::Relaxed);
         self.slot_buf_va[idx_u].store(if wrap_id != 0 { va } else { 0 }, Ordering::Relaxed);
         self.slot_nulls[idx_u].store(null_view, Ordering::Relaxed);
@@ -1617,6 +1658,7 @@ impl MetalHeap {
         }
         self.set_typed_slot(index, hit.typed_view);
         self.set_uav_buf_slot(index, hit.buf_uav);
+        self.set_rtas_slot(index, 0);
         self.set_maybe_batched(index, hit.entry, late, old_tex.as_ref(), late_batch);
         if let Some((_, addresses, _)) = &self.memory {
             // SAFETY: the view addresses hold 16 bytes per slot.
@@ -1758,6 +1800,7 @@ impl MetalHeap {
         }
         self.set_typed_slot(index, new_typed_view);
         self.set_uav_buf_slot(index, meta.buf_uav);
+        self.set_rtas_slot(index, meta.rtas_va);
         if let Some(tb) = new_texback {
             self.texback_slots.write().unwrap_or_else(|e| e.into_inner()).insert(index, tb);
             self.texback_bits[idx_u >> 6].fetch_or(bit, Ordering::Release);
@@ -2363,9 +2406,98 @@ fn forget_missed_heap(heap: usize) {
     }
 }
 
+/// Tracks dim-11 hardware RT acceleration structure SRV slots across live
+/// descriptor heaps so TLAS header rebuilds refresh bound slots in place
+/// without waiting for the title to recreate the SRV.
+#[derive(Default)]
+struct RtasSlots {
+    by_va: HashMap<u64, FxHashSet<(usize, u32)>>,
+    by_slot: HashMap<(usize, u32), u64>,
+}
+
+static RTAS_SLOTS: std::sync::OnceLock<Mutex<RtasSlots>> = std::sync::OnceLock::new();
+
+fn rtas_slots() -> &'static Mutex<RtasSlots> {
+    RTAS_SLOTS.get_or_init(|| Mutex::new(RtasSlots::default()))
+}
+
+pub(crate) fn update_rtas_slots(title_va: u64, header_gpu_va: u64) {
+    if title_va == 0 || header_gpu_va == 0 {
+        return;
+    }
+    let targets: Vec<(usize, u32)> = {
+        let Some(lock) = RTAS_SLOTS.get() else {
+            return;
+        };
+        let st = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(set) = st.by_va.get(&title_va) else {
+            return;
+        };
+        set.iter().copied().collect()
+    };
+    if targets.is_empty() {
+        return;
+    }
+    let heaps: HashMap<usize, Arc<MetalHeap>> = {
+        let live = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+        live.iter()
+            .flatten()
+            .filter_map(|(&addr, w)| Some((addr, w.upgrade()?)))
+            .collect()
+    };
+    let entry = Entry {
+        gpu: header_gpu_va,
+        view: 0,
+        metadata: 0,
+    };
+    for (heap_addr, slot) in targets {
+        let Some(h) = heaps.get(&heap_addr) else {
+            continue;
+        };
+        if slot >= h.count {
+            continue;
+        }
+        let sid = (slot as usize >> 8) & (SLOT_LOCKS - 1);
+        let _stripe = h.slot_locks[sid].lock().unwrap_or_else(|e| e.into_inner());
+        let still_bound = rtas_slots()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .by_slot
+            .get(&(heap_addr, slot))
+            .copied()
+            == Some(title_va);
+        if still_bound {
+            h.set(slot, entry, false, None);
+        }
+    }
+}
+
+fn forget_rtas_heap(heap: usize) {
+    let Some(lock) = RTAS_SLOTS.get() else {
+        return;
+    };
+    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let gone: Vec<((usize, u32), u64)> = st
+        .by_slot
+        .iter()
+        .filter(|&(&(h, _), _)| h == heap)
+        .map(|(&k, &v)| (k, v))
+        .collect();
+    for (k, va) in gone {
+        st.by_slot.remove(&k);
+        if let Some(set) = st.by_va.get_mut(&va) {
+            set.remove(&k);
+            if set.is_empty() {
+                st.by_va.remove(&va);
+            }
+        }
+    }
+}
+
 impl Drop for MetalHeap {
     fn drop(&mut self) {
         let self_addr = self as *const MetalHeap as usize;
+        forget_rtas_heap(self_addr);
         forget_missed_heap(self_addr);
         forget_late(self_addr);
         for stripe in self.slot_locks.iter() {
@@ -2451,6 +2583,7 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                         && let Some(header_va) = crate::metal::rt::lookup_tlas_header(va)
                             .or_else(crate::metal::rt::null_tlas_header_va)
                     {
+                        meta.rtas_va = va;
                         return Entry {
                             gpu: header_va,
                             view: 0,
@@ -2489,6 +2622,7 @@ fn entry(view: &View, sampler: bool, meta: &mut SlotMeta) -> Entry {
                     && let Some(header_va) = crate::metal::rt::lookup_tlas_header(va)
                         .or_else(crate::metal::rt::null_tlas_header_va)
                 {
+                    meta.rtas_va = va;
                     return Entry {
                         gpu: header_va,
                         view: 0,

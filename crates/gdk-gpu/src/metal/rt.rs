@@ -7,7 +7,7 @@
 use std::sync::{OnceLock, RwLock};
 use crate::fx::FxHashMap;
 
-use super::bridge::{Call, RtBuildArgs, RtGeomDesc, RtPrebuildArgs};
+use super::bridge::{Call, RtBlasJob, RtBuildArgs, RtCompactJob, RtGeomDesc, RtPrebuildArgs};
 use super::{Handle, Metal};
 
 /// `MTLAccelerationStructureUserIDInstanceDescriptor` (68 bytes).
@@ -42,12 +42,32 @@ impl MetalInstanceDesc {
             ],
             // D3D12 instance flags bits 0..3 match Metal MTLAccelerationStructureInstanceOptions:
             // bit 0: DisableTriangleCulling, bit 1: FrontFacingCCW, bit 2: Opaque, bit 3: NonOpaque.
-            options: d3d12_flags & 0xF,
+            // Metal forbids setting both Opaque and NonOpaque simultaneously.
+            options: {
+                let f = d3d12_flags & 0xF;
+                if (f & 0xC) == 0xC { f & !0xC } else { f }
+            },
             mask: u32::from(mask),
             intersection_function_table_offset: 0,
             acceleration_structure_index: blas_index,
             user_id: user_id & 0x00FF_FFFF,
         }
+    }
+
+    /// Bit-exact comparison (including float bit patterns) for static TLAS skip detection.
+    #[inline]
+    pub(crate) fn bits_eq(&self, other: &Self) -> bool {
+        self.options == other.options
+            && self.mask == other.mask
+            && self.intersection_function_table_offset == other.intersection_function_table_offset
+            && self.acceleration_structure_index == other.acceleration_structure_index
+            && self.user_id == other.user_id
+            && self
+                .transform
+                .iter()
+                .flatten()
+                .zip(other.transform.iter().flatten())
+                .all(|(a, b)| a.to_bits() == b.to_bits())
     }
 }
 
@@ -90,10 +110,13 @@ fn rtas_map() -> &'static RwLock<FxHashMap<u64, u64>> {
 
 pub(crate) fn register_tlas_header(title_va: u64, header_gpu_va: u64) {
     if title_va != 0 && header_gpu_va != 0 {
-        rtas_map()
-            .write()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(title_va, header_gpu_va);
+        let changed = {
+            let mut map = rtas_map().write().unwrap_or_else(|e| e.into_inner());
+            map.insert(title_va, header_gpu_va) != Some(header_gpu_va)
+        };
+        if changed {
+            crate::descriptor::metal::update_rtas_slots(title_va, header_gpu_va);
+        }
     }
 }
 
@@ -225,6 +248,90 @@ impl Metal {
             ..Default::default()
         };
         unsafe { self.bridge.call(Call::RtBuild, &mut a) == 0 && a.ok != 0 }
+    }
+
+    /// Encodes a batch of BLAS builds/refits into a single command buffer and
+    /// encoder on `rt_queue` with one `rt_event` signal.
+    pub(crate) fn rt_build_blas_batch(&self, jobs: &mut [RtBlasJob], sync: bool) -> bool {
+        if jobs.is_empty() {
+            return false;
+        }
+        let mut a = RtBuildArgs {
+            kind: 4,
+            count: jobs.len() as u64,
+            geoms_ptr: jobs.as_mut_ptr() as u64,
+            flags: u64::from(sync),
+            ..Default::default()
+        };
+        unsafe { self.bridge.call(Call::RtBuild, &mut a) == 0 && a.ok != 0 }
+    }
+
+    /// Phase 1 of non-blocking BLAS compaction: enqueues one command buffer on
+    /// `rt_queue` that writes compacted sizes (8 bytes each) for `handles` into
+    /// `size_buf` at `offset`, returning the `rt_event` serial to poll.
+    pub(crate) fn rt_compact_query(
+        &self,
+        handles: &[Handle],
+        size_buf: Handle,
+        offset: u64,
+        sync: bool,
+    ) -> Option<u64> {
+        if handles.is_empty() {
+            return None;
+        }
+        let mut a = RtBuildArgs {
+            kind: 2,
+            instance_buf: size_buf,
+            instance_offset: offset,
+            blas_handles_ptr: handles.as_ptr() as u64,
+            blas_count: handles.len() as u64,
+            flags: u64::from(sync),
+            ..Default::default()
+        };
+        if unsafe { self.bridge.call(Call::RtBuild, &mut a) } != 0 || a.ok == 0 {
+            return None;
+        }
+        Some(a.as_size)
+    }
+
+    /// Phase 2 of non-blocking BLAS compaction: allocates compact acceleration
+    /// structures and copies all `jobs` in one command buffer on `rt_queue`.
+    pub(crate) fn rt_compact_copy(&self, jobs: &mut [RtCompactJob], sync: bool) -> bool {
+        if jobs.is_empty() {
+            return false;
+        }
+        let mut a = RtBuildArgs {
+            kind: 3,
+            count: jobs.len() as u64,
+            geoms_ptr: jobs.as_mut_ptr() as u64,
+            flags: u64::from(sync),
+            ..Default::default()
+        };
+        unsafe { self.bridge.call(Call::RtBuild, &mut a) == 0 && a.ok != 0 }
+    }
+
+    /// Non-blocking poll of `rt_event.signaledValue`.
+    pub(crate) fn rt_event_signaled(&self) -> u64 {
+        let mut a = RtBuildArgs {
+            kind: 5,
+            flags: 0,
+            ..Default::default()
+        };
+        if unsafe { self.bridge.call(Call::RtBuild, &mut a) } != 0 || a.ok == 0 {
+            return 0;
+        }
+        a.as_size
+    }
+
+    /// Waits for in-flight BLAS (`rt_event`) and TLAS (`rt_tlas_event`) work to
+    /// complete (used only when the RT staging ring wraps).
+    pub(crate) fn rt_wait_idle(&self) {
+        let mut a = RtBuildArgs {
+            kind: 5,
+            flags: 1,
+            ..Default::default()
+        };
+        let _ = unsafe { self.bridge.call(Call::RtBuild, &mut a) };
     }
 
     pub(crate) fn rt_build_tlas(
@@ -454,6 +561,254 @@ mod tests {
         m.release(tlas.handle);
         m.release(blas.handle);
         m.release(ibuf.handle);
+        m.release(vbuf.handle);
+    }
+
+    #[test]
+    fn metal_blas_batch_and_two_phase_async_compaction() {
+        let Some(m) = crate::metal::metal() else { return };
+        if !m.supports_raytracing() {
+            return;
+        }
+        // 1024-triangle grid so compaction has real BVH slack to reclaim.
+        let mut verts: Vec<[f32; 3]> = Vec::with_capacity(1024 * 3);
+        for i in 0..1024u32 {
+            let x = (i & 31) as f32;
+            let y = (i >> 5) as f32;
+            verts.push([x, y, 2.0]);
+            verts.push([x + 0.8, y, 2.0]);
+            verts.push([x, y + 0.8, 2.0]);
+        }
+        let vbytes = verts.len() * std::mem::size_of::<[f32; 3]>();
+        let vbuf = m.new_buffer(vbytes).expect("vertex buffer");
+        unsafe {
+            std::ptr::copy_nonoverlapping(verts.as_ptr().cast::<u8>(), vbuf.cpu as *mut u8, vbytes);
+        }
+        // Native Half3 (fmt 1), Short3Normalized (fmt 2), UShort3Normalized (fmt 3) buffers.
+        let half_verts: [[u16; 4]; 3] = [
+            [0xBC00, 0xBC00, 0x4000, 0], // (-1, -1, 2)
+            [0x4200, 0xBC00, 0x4000, 0], // ( 3, -1, 2)
+            [0xBC00, 0x4200, 0x4000, 0], // (-1,  3, 2)
+        ];
+        let hbuf = m.new_buffer(64).expect("half3 buffer");
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                half_verts.as_ptr().cast::<u8>(),
+                hbuf.cpu as *mut u8,
+                std::mem::size_of_val(&half_verts),
+            );
+        }
+        let snorm_verts: [[i16; 4]; 3] = [
+            [-32767, -32767, 0, 0],
+            [32767, -32767, 0, 0],
+            [-32767, 32767, 0, 0],
+        ];
+        let sbuf = m.new_buffer(64).expect("short3norm buffer");
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                snorm_verts.as_ptr().cast::<u8>(),
+                sbuf.cpu as *mut u8,
+                std::mem::size_of_val(&snorm_verts),
+            );
+        }
+        let unorm_verts: [[u16; 4]; 3] = [
+            [0, 0, 65535, 0],
+            [65535, 0, 65535, 0],
+            [0, 65535, 65535, 0],
+        ];
+        let ubuf = m.new_buffer(64).expect("ushort3norm buffer");
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                unorm_verts.as_ptr().cast::<u8>(),
+                ubuf.cpu as *mut u8,
+                std::mem::size_of_val(&unorm_verts),
+            );
+        }
+        let g_grid = [RtGeomDesc {
+            vertex_buf: vbuf.handle,
+            vertex_stride: 12,
+            vertex_count: verts.len() as u64,
+            opaque: 1,
+            vertex_format: 0,
+            ..Default::default()
+        }];
+        let g_half = [RtGeomDesc {
+            vertex_buf: hbuf.handle,
+            vertex_stride: 8,
+            vertex_count: 3,
+            opaque: 1,
+            vertex_format: 1,
+            ..Default::default()
+        }];
+        let g_snorm = [RtGeomDesc {
+            vertex_buf: sbuf.handle,
+            vertex_stride: 8,
+            vertex_count: 3,
+            opaque: 1,
+            vertex_format: 2,
+            ..Default::default()
+        }];
+        let g_unorm = [RtGeomDesc {
+            vertex_buf: ubuf.handle,
+            vertex_stride: 8,
+            vertex_count: 3,
+            opaque: 1,
+            vertex_format: 3,
+            ..Default::default()
+        }];
+        let mut jobs = [
+            RtBlasJob { geoms_ptr: g_grid.as_ptr() as u64, geom_count: 1, ..Default::default() },
+            RtBlasJob { geoms_ptr: g_half.as_ptr() as u64, geom_count: 1, ..Default::default() },
+            RtBlasJob { geoms_ptr: g_snorm.as_ptr() as u64, geom_count: 1, ..Default::default() },
+            RtBlasJob { geoms_ptr: g_unorm.as_ptr() as u64, geom_count: 1, ..Default::default() },
+        ];
+        assert!(m.rt_build_blas_batch(&mut jobs, true), "batched BLAS build must succeed");
+        for job in &jobs {
+            assert_eq!(job.ok, 1);
+            assert_ne!(job.handle, 0);
+            assert_ne!(job.gpu_resource_id, 0);
+        }
+
+        // Two-phase compaction on the 1024-triangle grid BLAS.
+        let sz_buf = m.new_buffer(64).expect("compact size buffer");
+        let sig = m
+            .rt_compact_query(&[jobs[0].handle], sz_buf.handle, 0, true)
+            .expect("rt_compact_query");
+        assert!(m.rt_event_signaled() >= sig);
+        let compact_sz = unsafe { *(sz_buf.cpu as *const u64) };
+        assert!(compact_sz > 0, "compacted size must be non-zero");
+        if compact_sz + 4096 < jobs[0].as_size {
+            let mut cjobs = [RtCompactJob {
+                src_handle: jobs[0].handle,
+                compact_size: compact_sz,
+                ..Default::default()
+            }];
+            assert!(m.rt_compact_copy(&mut cjobs, true), "rt_compact_copy");
+            assert_eq!(cjobs[0].ok, 1);
+            assert_ne!(cjobs[0].dst_handle, 0);
+            assert!(compact_sz < jobs[0].as_size);
+            m.release(cjobs[0].dst_handle);
+        }
+
+        m.release(sz_buf.handle);
+        for job in &jobs {
+            m.release(job.handle);
+        }
+        m.release(ubuf.handle);
+        m.release(sbuf.handle);
+        m.release(hbuf.handle);
+        m.release(vbuf.handle);
+    }
+
+    #[cfg(macbox_dxc_metal)]
+    #[test]
+    fn metal_rayquery_short3norm_with_row_major_transform3x4() {
+        const RAYQUERY_DXIL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/metal-rayquery.dxil"));
+        let m = crate::metal::metal().expect("Metal backend must be initialized");
+        assert!(m.supports_raytracing());
+
+        // Short3Normalized triangle at z = 0 covering (-1..1, -1..1).
+        let snorm_verts: [[i16; 4]; 3] = [
+            [-32767, -32767, 0, 0],
+            [32767, -32767, 0, 0],
+            [-32767, 32767, 0, 0],
+        ];
+        let vbuf = m.new_buffer(64).expect("snorm vertex buffer");
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                snorm_verts.as_ptr().cast::<u8>(),
+                vbuf.cpu as *mut u8,
+                std::mem::size_of_val(&snorm_verts),
+            );
+        }
+        // Row-major D3D12 Transform3x4: scale XY by 2, translate Z by +2.0.
+        // If Metal mistakenly treated this as column-major, ray (0,0,0)->+Z would
+        // miss or hit the wrong depth.
+        let xform_row_major: [[f32; 4]; 3] = [
+            [2.0, 0.0, 0.0, 0.0],
+            [0.0, 2.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 2.0],
+        ];
+        let tbuf = m.new_buffer(64).expect("transform buffer");
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                xform_row_major.as_ptr().cast::<u8>(),
+                tbuf.cpu as *mut u8,
+                std::mem::size_of_val(&xform_row_major),
+            );
+        }
+        let geom = RtGeomDesc {
+            vertex_buf: vbuf.handle,
+            vertex_stride: 8,
+            vertex_count: 3,
+            transform_buf: tbuf.handle,
+            transform_offset: 0,
+            opaque: 1,
+            vertex_format: 2, // Short3Normalized
+            ..Default::default()
+        };
+        let blas = m.rt_build_blas(&[geom], true, false).expect("snorm+xform blas");
+
+        let identity = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+        ];
+        let inst = MetalInstanceDesc::from_d3d12_row_major(identity, 0xFF, 0, 4, 0);
+        let ibuf = m.new_buffer(128).expect("instance buffer");
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                (&raw const inst).cast::<u8>(),
+                ibuf.cpu as *mut u8,
+                std::mem::size_of::<MetalInstanceDesc>(),
+            );
+        }
+        let tlas = m
+            .rt_build_tlas(ibuf.handle, 0, 1, &[blas.handle], &[77], true, false)
+            .expect("tlas");
+
+        let out_buf = m.new_buffer(64).expect("output buffer");
+        let heap = m.new_buffer(64).expect("descriptor heap");
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct Entry {
+            gpu: u64,
+            view: u64,
+            metadata: u64,
+        }
+        let entries = [
+            Entry { gpu: tlas.header_gpu_va, view: 0, metadata: 0 },
+            Entry { gpu: out_buf.gpu, view: 0, metadata: 64 },
+        ];
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                entries.as_ptr().cast::<u8>(),
+                heap.cpu as *mut u8,
+                std::mem::size_of_val(&entries),
+            );
+        }
+        let pipe = m.compute_pipeline(RAYQUERY_DXIL, false).expect("rayquery pipeline");
+        let mut s = crate::metal::Stream::default();
+        s.dispatch(pipe.handle, [2, 1, 1], (heap.handle, 0), &[], [1, 1, 1]);
+        let serial = m.submit(&mut s).expect("submit");
+        m.wait(serial, std::time::Duration::from_secs(5));
+
+        let words = unsafe { std::slice::from_raw_parts(out_buf.cpu as *const u32, 8) };
+        let hit0 = words[0];
+        let t0 = f32::from_bits(words[1]);
+        let hit1 = words[4];
+        assert_eq!(hit0, 1, "Short3Normalized + row-major Transform3x4 must hit at z=2");
+        assert!((t0 - 2.0).abs() < 1e-3, "expected t=2.0 from row-major Z+2 transform, got {t0}");
+        assert_eq!(hit1, 0, "miss ray must still miss");
+
+        m.release(pipe.handle);
+        m.release(heap.handle);
+        m.release(out_buf.handle);
+        m.release(tlas.header_handle);
+        m.release(tlas.handle);
+        m.release(blas.handle);
+        m.release(ibuf.handle);
+        m.release(tbuf.handle);
         m.release(vbuf.handle);
     }
 }

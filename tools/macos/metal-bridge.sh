@@ -78,12 +78,19 @@ typedef uint64_t u64;
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
 static id<MTLCommandQueue> compute_queue;
+static id<MTLCommandQueue> rt_queue;
 static id<MTLSharedEvent> event;
 static id<MTLSharedEvent> compute_event;
 static id<MTLSharedEvent> queue_order_event;
 static u64 queue_order_seq;
+static id<MTLSharedEvent> rt_event;
+static id<MTLSharedEvent> rt_tlas_event;
+static _Atomic u64 rt_event_val = 0;
+static _Atomic u64 rt_event_waited = 0;
+static _Atomic u64 rt_tlas_event_val = 0;
+static _Atomic u64 rt_blas_inflight = 0;
 static int async_compute_on = 0;
-static u64 last_direct_serial;
+static _Atomic u64 last_direct_serial;
 static u64 last_compute_serial;
 static u64 last_upload_serial;
 static os_unfair_lock done_lock = OS_UNFAIR_LOCK_INIT;
@@ -1482,6 +1489,15 @@ static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *
         }
         if (measure && cnt_out) *cnt_out += n;
     }
+    int req_rt = 0;
+    // New or released BLAS/TLAS: commit residency_rt before work runs so fresh
+    // BLASes (even when TLAS is skipped) stay resident and freed ones leave.
+    if (residency_rt && (residency_rt_added || residency_rt_removed >= 16)) {
+        [residency_rt commit];
+        if (residency_detach) { [residency_rt requestResidency]; req_rt = 1; }
+        residency_rt_added = 0;
+        residency_rt_removed = 0;
+    }
     // Detached residency sets (`requestResidency` without queue attachment) can
     // lapse after ~2 s without a refresh. Enforce the `residency_keep_ns`
     // keepalive on submissions as well as on present so headless workloads and
@@ -1493,7 +1509,7 @@ static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *
             if (residency && !req_r) [residency requestResidency];
             if (residency_wraps && !req_rw) [residency_wraps requestResidency];
             if (residency_recent && !req_rr) [residency_recent requestResidency];
-            if (residency_rt) [residency_rt requestResidency];
+            if (residency_rt && !req_rt) [residency_rt requestResidency];
         }
     }
     os_unfair_lock_unlock(&residency_lock);
@@ -1582,6 +1598,15 @@ static void maintain_residency_on_present(u64 frame)
         if (residency_detach) [residency_wraps requestResidency];
         residency_wraps_added = 0;
         residency_wraps_removed = 0;
+        n++;
+    }
+    // Released BLAS/TLAS: the queues hold `residency_rt`, so commit removals
+    // here too rather than only at the next fresh TLAS build.
+    if (residency_rt && (residency_rt_removed >= 16 || (residency_rt_removed > 0 && ((frame & 63) == 0 || residency_flush_removals)))) {
+        [residency_rt commit];
+        if (residency_detach) [residency_rt requestResidency];
+        residency_rt_added = 0;
+        residency_rt_removed = 0;
         n++;
     }
     residency_flush_removals = 0;
@@ -1689,7 +1714,15 @@ static NTSTATUS init(void *p)
                     [queue addResidencySet:residency];
                     [queue addResidencySet:residency_wraps];
                     [queue addResidencySet:residency_recent];
-                    if (residency_rt) [queue addResidencySet:residency_rt];
+                }
+                // Acceleration structures stay attached in every mode: a
+                // dispatch reaches instanced BLASes only through the TLAS, and
+                // `requestResidency` alone leaves them unread (every ray
+                // misses once a BLAS outgrows a few dozen triangles). The set
+                // holds only RT structures and headers, so it stays small.
+                if (residency_rt) {
+                    [queue addResidencySet:residency_rt];
+                    if (compute_queue) [compute_queue addResidencySet:residency_rt];
                 }
             }
             init_cache(a->cache, a->archive_write != 0);

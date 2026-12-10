@@ -73,6 +73,18 @@ static NTSTATUS submit(void *p)
                 [commands encodeWaitForEvent:event value:last_upload_serial];
             }
         }
+        if (rt_event) {
+            u64 rt_cur = atomic_load_explicit(&rt_event_val, memory_order_acquire);
+            if (!use_compute) {
+                u64 rt_waited = atomic_load_explicit(&rt_event_waited, memory_order_relaxed);
+                if (rt_cur > rt_waited) {
+                    [commands encodeWaitForEvent:rt_event value:rt_cur];
+                    atomic_store_explicit(&rt_event_waited, rt_cur, memory_order_release);
+                }
+            } else if (rt_cur > 0 && rt_event.signaledValue < rt_cur) {
+                [commands encodeWaitForEvent:rt_event value:rt_cur];
+            }
+        }
         NSMutableArray *cb_retain = nil;
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0;
         int cur_ctlab = 0, cur_rtlab[4] = {0, 0, 0, 0}, err_cenc_used = 0;
@@ -4005,7 +4017,26 @@ struct rt_geom_desc {
     u64 index_type; // 0 = none, 1 = uint16, 2 = uint32
     u64 transform_buf;
     u64 transform_offset;
-    u64 opaque;
+    u64 opaque; // bit 0 = opaque, bit 1 = no_duplicate_anyhit
+    u64 vertex_format; // 0=Float3, 1=Half3, 2=Short3Norm, 3=UShort3Norm, 4=Float2, 5=Half2, 6=Short2Norm, 7=UShort2Norm
+};
+
+struct rt_blas_job {
+    u64 geoms_ptr; // const struct rt_geom_desc*
+    u64 geom_count;
+    u64 flags; // bit 1: allow_refit, bit 2: do_refit
+    u64 handle; // in (do_refit) / out (build)
+    u64 gpu_resource_id;
+    u64 as_size;
+    u64 ok;
+};
+
+struct rt_compact_job {
+    u64 src_handle;
+    u64 compact_size; // in: target bytes from writeCompactedAccelerationStructureSize
+    u64 dst_handle; // out
+    u64 gpu_resource_id; // out
+    u64 ok; // out
 };
 
 struct rt_prebuild_args {
@@ -4021,22 +4052,76 @@ struct rt_prebuild_args {
 };
 
 struct rt_build_args {
-    u64 kind; // 0 = BLAS, 1 = TLAS
-    u64 count; // num_geoms for BLAS, instance_count for TLAS
-    u64 geoms_ptr; // const struct rt_geom_desc* for BLAS
-    u64 instance_buf; // MTLBuffer handle for TLAS
+    u64 kind; // 0=BLAS, 1=TLAS, 2=compact_query, 3=compact_copy, 4=blas_batch, 5=rt_sync
+    u64 count; // num_geoms / instance_count / job_count
+    u64 geoms_ptr; // const rt_geom_desc* (kind 0), rt_blas_job* (kind 4), rt_compact_job* (kind 3)
+    u64 instance_buf; // MTLBuffer handle (TLAS instances or compact-size output buffer)
     u64 instance_offset;
-    u64 blas_handles_ptr; // const u64* of BLAS handles for TLAS
+    u64 blas_handles_ptr; // const u64* of BLAS handles (TLAS or compact_query)
     u64 blas_count;
     u64 contrib_ptr; // const uint32_t* of length count for addressOfInstanceContributions
-    u64 flags; // bit 0: sync wait, bit 1: refit existing `handle`
+    u64 flags; // bit 0: sync wait, bit 1: allow_refit, bit 2: do_refit
     u64 handle; // out (or in/out for refit): MTLAccelerationStructure handle
     u64 header_handle; // out (TLAS): 64-byte IRRaytracingAccelerationStructureGPUHeader MTLBuffer handle
     u64 header_gpu_va; // out (TLAS): GPU VA of header buffer for IRDescriptorTableSetAccelerationStructure
     u64 gpu_resource_id; // out: accelerationStructure.gpuResourceID._impl
-    u64 as_size; // out: allocated size in bytes
+    u64 as_size; // out: allocated size in bytes (or rt_event serial for kind 2/5)
     u64 ok;
 };
+
+static MTLAttributeFormat rt_vertex_format(u64 fmt, NSUInteger *default_stride_out)
+{
+    switch (fmt) {
+        case 1: *default_stride_out = 6; return MTLAttributeFormatHalf3;
+        case 2: *default_stride_out = 6; return MTLAttributeFormatShort3Normalized;
+        case 3: *default_stride_out = 6; return MTLAttributeFormatUShort3Normalized;
+        case 4: *default_stride_out = 8; return MTLAttributeFormatFloat2;
+        case 5: *default_stride_out = 4; return MTLAttributeFormatHalf2;
+        case 6: *default_stride_out = 4; return MTLAttributeFormatShort2Normalized;
+        case 7: *default_stride_out = 4; return MTLAttributeFormatUShort2Normalized;
+        default: *default_stride_out = 12; return MTLAttributeFormatFloat3;
+    }
+}
+
+static MTLAccelerationStructureUsage rt_static_blas_usage(void)
+{
+    static int fast_intersect = -1;
+    if (fast_intersect < 0) {
+        const char *v = getenv("MACBOX_METAL_RT_FAST_INTERSECT");
+        fast_intersect = (!v || strcmp(v, "0") != 0) ? 1 : 0;
+    }
+#if defined(__MAC_26_0)
+    if (fast_intersect) {
+        if (@available(macOS 26.0, *)) {
+            return MTLAccelerationStructureUsagePreferFastIntersection;
+        }
+    }
+#endif
+    return MTLAccelerationStructureUsageNone;
+}
+
+static MTLAccelerationStructureUsage rt_tlas_usage(u64 flags)
+{
+    static int mode = -1;
+    if (mode < 0) {
+        const char *v = getenv("MACBOX_METAL_RT_TLAS_USAGE");
+        if (v && strcmp(v, "fast") == 0) mode = 1;
+        else if (v && strcmp(v, "none") == 0) mode = 0;
+        else mode = 2; // default: PreferFastIntersection on macOS 26+, UsageNone on macOS 15
+    }
+    MTLAccelerationStructureUsage u = MTLAccelerationStructureUsageNone;
+    if (mode == 1) {
+        u = MTLAccelerationStructureUsagePreferFastBuild;
+    } else if (mode == 2) {
+#if defined(__MAC_26_0)
+        if (@available(macOS 26.0, *)) {
+            u = MTLAccelerationStructureUsagePreferFastIntersection;
+        }
+#endif
+    }
+    if (flags & 2) u |= MTLAccelerationStructureUsageRefit;
+    return u;
+}
 
 static MTLPrimitiveAccelerationStructureDescriptor *make_blas_desc(const struct rt_geom_desc *geoms, u64 count, u64 flags)
 {
@@ -4048,8 +4133,9 @@ static MTLPrimitiveAccelerationStructureDescriptor *make_blas_desc(const struct 
             d.vertexBuffer = OBJ(g->vertex_buf);
             d.vertexBufferOffset = (NSUInteger)g->vertex_offset;
         }
-        d.vertexStride = (NSUInteger)(g->vertex_stride ? g->vertex_stride : 12);
-        d.vertexFormat = MTLAttributeFormatFloat3;
+        NSUInteger nat_stride = 12;
+        d.vertexFormat = rt_vertex_format(g->vertex_format, &nat_stride);
+        d.vertexStride = (NSUInteger)(g->vertex_stride ? g->vertex_stride : nat_stride);
         if (g->index_buf && g->index_count > 0 && g->index_type != 0) {
             d.indexBuffer = OBJ(g->index_buf);
             d.indexBufferOffset = (NSUInteger)g->index_offset;
@@ -4061,25 +4147,53 @@ static MTLPrimitiveAccelerationStructureDescriptor *make_blas_desc(const struct 
         if (g->transform_buf) {
             d.transformationMatrixBuffer = OBJ(g->transform_buf);
             d.transformationMatrixBufferOffset = (NSUInteger)g->transform_offset;
+            if (@available(macOS 15.0, *)) {
+                d.transformationMatrixLayout = MTLMatrixLayoutRowMajor;
+            }
         }
-        d.opaque = g->opaque ? YES : NO;
+        d.opaque = (g->opaque & 1) ? YES : NO;
+        d.allowDuplicateIntersectionFunctionInvocation = (g->opaque & 2) ? NO : YES;
         [arr addObject:d];
     }
     MTLPrimitiveAccelerationStructureDescriptor *desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
     desc.geometryDescriptors = arr;
-    desc.usage = (flags & 2) ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone;
+    desc.usage = (flags & 2)
+        ? (MTLAccelerationStructureUsageRefit | MTLAccelerationStructureUsagePreferFastBuild)
+        : rt_static_blas_usage();
     return desc;
 }
 
-static id<MTLCommandQueue> rt_queue = nil;
-static id<MTLSharedEvent> rt_event = nil;
-static _Atomic u64 rt_event_val = 0;
-static _Atomic u64 rt_event_waited = 0;
-static _Atomic u64 rt_blas_inflight = 0;
 static os_unfair_lock rt_queue_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock rt_scratch_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLBuffer> rt_blas_scratch = nil;
 static id<MTLBuffer> rt_tlas_scratch = nil;
+
+static void ensure_rt_queue_locked(void)
+{
+    if (!rt_queue) {
+        rt_queue = [device newCommandQueue];
+        // Acceleration structures stay attached in every mode; main resource
+        // residency sets follow `residency_detach` just like `queue` so
+        // `rt_queue` never triggers macOS wired-memory double-counting stalls.
+        if (rt_queue && residency_rt) [rt_queue addResidencySet:residency_rt];
+        if (rt_queue && !per_cb_residency && !residency_detach) {
+            if (residency) [rt_queue addResidencySet:residency];
+            if (residency_wraps) [rt_queue addResidencySet:residency_wraps];
+            if (residency_recent) [rt_queue addResidencySet:residency_recent];
+        }
+    }
+    if (!rt_event) rt_event = [device newSharedEvent];
+    if (!rt_tlas_event) rt_tlas_event = [device newSharedEvent];
+}
+
+static void ensure_rt_queue(void)
+{
+    if (!rt_queue || !rt_event || !rt_tlas_event) {
+        pthread_mutex_lock(&submit_lock);
+        ensure_rt_queue_locked();
+        pthread_mutex_unlock(&submit_lock);
+    }
+}
 
 static id<MTLBuffer> ensure_rt_scratch(int is_tlas, u64 need)
 {
@@ -4111,8 +4225,7 @@ static NTSTATUS rt_prebuild(void *p)
         } else {
             MTLInstanceAccelerationStructureDescriptor *inst_desc = [MTLInstanceAccelerationStructureDescriptor descriptor];
             inst_desc.instanceCount = (NSUInteger)a->count;
-            inst_desc.usage = MTLAccelerationStructureUsagePreferFastBuild
-                | ((a->flags & 2) ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone);
+            inst_desc.usage = rt_tlas_usage(a->flags);
             desc = inst_desc;
         }
         MTLAccelerationStructureSizes sz = [device accelerationStructureSizesWithDescriptor:desc];
@@ -4130,6 +4243,262 @@ static NTSTATUS rt_build(void *p)
     a->ok = 0;
     if (!device || !queue || !device.supportsRaytracing || gpu_dead()) return 0;
     @autoreleasepool {
+        ensure_rt_queue();
+        if (gpu_dead()) return 0;
+        int rt_err_info = error_info_level();
+
+        // kind == 5: RT synchronization helper.
+        // flags == 0: non-blocking poll of `rt_event.signaledValue` (returned in `a->as_size`).
+        // flags == 1: wait for pending BLAS (`rt_event`) and TLAS (`rt_tlas_event`) work to finish.
+        if (a->kind == 5) {
+            if (a->flags & 1) {
+                u64 rv = atomic_load_explicit(&rt_event_val, memory_order_acquire);
+                if (rt_event && rv > 0 && rt_event.signaledValue < rv) {
+                    [rt_event waitUntilSignaledValue:rv timeoutMS:500];
+                }
+                u64 tv = atomic_load_explicit(&rt_tlas_event_val, memory_order_acquire);
+                if (rt_tlas_event && tv > 0 && rt_tlas_event.signaledValue < tv) {
+                    [rt_tlas_event waitUntilSignaledValue:tv timeoutMS:500];
+                }
+            }
+            a->as_size = rt_event ? rt_event.signaledValue : 0;
+            a->ok = 1;
+            return 0;
+        }
+
+        // kind == 2: async batch writeCompactedAccelerationStructureSize query.
+        if (a->kind == 2) {
+            if (!a->blas_count || !a->blas_handles_ptr || !a->instance_buf) return 0;
+            const u64 *bh = (const u64 *)(uintptr_t)a->blas_handles_ptr;
+            id<MTLBuffer> sz_buf = OBJ(a->instance_buf);
+            if (!sz_buf) return 0;
+            os_unfair_lock_lock(&rt_queue_lock);
+            id<MTLCommandQueue> bq = rt_queue ? rt_queue : queue;
+            id<MTLCommandBuffer> cb = new_command_buffer(bq, 1, @"rt-blas-compact-query");
+            id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+            if (rt_err_info > 0) enc.label = @"rt-blas-compact-query";
+            for (u64 i = 0; i < a->blas_count; i++) {
+                id<MTLAccelerationStructure> src_as = OBJ(bh[i]);
+                if (src_as) {
+                    [enc writeCompactedAccelerationStructureSize:src_as
+                                                        toBuffer:sz_buf
+                                                          offset:(NSUInteger)(a->instance_offset + i * 8)
+                                                    sizeDataType:MTLDataTypeULong];
+                }
+            }
+            [enc endEncoding];
+            u64 sig = 0;
+            if (rt_event) {
+                sig = atomic_fetch_add_explicit(&rt_event_val, 1, memory_order_acq_rel) + 1;
+                [cb encodeSignalEvent:rt_event value:sig];
+            }
+            atomic_fetch_add_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> _cb) {
+                if (_cb.status == MTLCommandBufferStatusError) {
+                    if (error_word) atomic_fetch_add(error_word, 1);
+                    if (sig) bump_shared_event(rt_event, sig);
+                    gpu_error(_cb.error);
+                    if (rt_err_info > 0) {
+                        static _Atomic u64 rcsaid;
+                        if (atomic_fetch_add(&rcsaid, 1) < 4) {
+                            fprintf(stderr, "macbox_metal: rt compact-query failed: code %ld, %s\n",
+                                    (long)_cb.error.code, _cb.error.localizedDescription.UTF8String ?: "?");
+                            log_encoder_infos(_cb.error);
+                        }
+                    }
+                }
+                atomic_fetch_sub_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
+            }];
+            [cb commit];
+            os_unfair_lock_unlock(&rt_queue_lock);
+            if (a->flags & 1) {
+                [cb waitUntilCompleted];
+                if (cb.status == MTLCommandBufferStatusError) {
+                    gpu_error(cb.error);
+                    return 0;
+                }
+            }
+            a->as_size = sig;
+            a->ok = 1;
+            return 0;
+        }
+
+        // kind == 3: async batch copyAndCompactAccelerationStructure.
+        if (a->kind == 3) {
+            if (!a->count || !a->geoms_ptr) return 0;
+            struct rt_compact_job *jobs = (struct rt_compact_job *)(uintptr_t)a->geoms_ptr;
+            NSMutableArray *srcs = [NSMutableArray arrayWithCapacity:(NSUInteger)a->count];
+            NSMutableArray *dsts = [NSMutableArray arrayWithCapacity:(NSUInteger)a->count];
+            for (u64 i = 0; i < a->count; i++) {
+                jobs[i].ok = 0;
+                jobs[i].dst_handle = 0;
+                jobs[i].gpu_resource_id = 0;
+                id<MTLAccelerationStructure> src_as = OBJ(jobs[i].src_handle);
+                if (!src_as || jobs[i].compact_size == 0) continue;
+                id<MTLAccelerationStructure> dst_as = [device newAccelerationStructureWithSize:(NSUInteger)jobs[i].compact_size];
+                if (!dst_as) continue;
+                make_resident_rt(dst_as);
+                jobs[i].dst_handle = (u64)(uintptr_t)(__bridge_retained void *)dst_as;
+                jobs[i].gpu_resource_id = dst_as.gpuResourceID._impl;
+                jobs[i].ok = 1;
+                [srcs addObject:src_as];
+                [dsts addObject:dst_as];
+            }
+            if (srcs.count == 0) return 0;
+            commit_residency_rt();
+            os_unfair_lock_lock(&rt_queue_lock);
+            id<MTLCommandQueue> bq = rt_queue ? rt_queue : queue;
+            id<MTLCommandBuffer> cb = new_command_buffer(bq, 1, @"rt-blas-compact-copy");
+            id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+            if (rt_err_info > 0) enc.label = @"rt-blas-compact-copy";
+            for (NSUInteger i = 0; i < srcs.count; i++) {
+                [enc copyAndCompactAccelerationStructure:srcs[i] toAccelerationStructure:dsts[i]];
+            }
+            [enc endEncoding];
+            u64 sig = 0;
+            if (rt_event) {
+                sig = atomic_fetch_add_explicit(&rt_event_val, 1, memory_order_acq_rel) + 1;
+                [cb encodeSignalEvent:rt_event value:sig];
+            }
+            atomic_fetch_add_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> _cb) {
+                if (_cb.status == MTLCommandBufferStatusError) {
+                    if (error_word) atomic_fetch_add(error_word, 1);
+                    if (sig) bump_shared_event(rt_event, sig);
+                    gpu_error(_cb.error);
+                    if (rt_err_info > 0) {
+                        static _Atomic u64 rccsaid;
+                        if (atomic_fetch_add(&rccsaid, 1) < 4) {
+                            fprintf(stderr, "macbox_metal: rt compact-copy failed: code %ld, %s\n",
+                                    (long)_cb.error.code, _cb.error.localizedDescription.UTF8String ?: "?");
+                            log_encoder_infos(_cb.error);
+                        }
+                    }
+                }
+                atomic_fetch_sub_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
+            }];
+            [cb commit];
+            os_unfair_lock_unlock(&rt_queue_lock);
+            if (a->flags & 1) {
+                [cb waitUntilCompleted];
+                if (cb.status == MTLCommandBufferStatusError) {
+                    gpu_error(cb.error);
+                    return 0;
+                }
+            }
+            a->as_size = sig;
+            a->ok = 1;
+            return 0;
+        }
+
+        // kind == 4: batched BLAS build/refit (1 CB + 1 encoder + 1 rt_event signal).
+        if (a->kind == 4) {
+            if (!a->count || !a->geoms_ptr) return 0;
+            struct rt_blas_job *jobs = (struct rt_blas_job *)(uintptr_t)a->geoms_ptr;
+            NSMutableArray *descs = [NSMutableArray arrayWithCapacity:(NSUInteger)a->count];
+            NSMutableArray *asses = [NSMutableArray arrayWithCapacity:(NSUInteger)a->count];
+            uint8_t *refits = calloc((size_t)a->count, 1);
+            if (!refits) return 0;
+            u64 max_scratch = 256;
+            int any_dynamic = 0;
+            int any_new = 0;
+            NSUInteger valid_n = 0;
+            for (u64 i = 0; i < a->count; i++) {
+                jobs[i].ok = 0;
+                if (!jobs[i].geom_count || !jobs[i].geoms_ptr) continue;
+                const struct rt_geom_desc *geoms = (const struct rt_geom_desc *)(uintptr_t)jobs[i].geoms_ptr;
+                MTLPrimitiveAccelerationStructureDescriptor *desc = make_blas_desc(geoms, jobs[i].geom_count, jobs[i].flags);
+                MTLAccelerationStructureSizes sz = [device accelerationStructureSizesWithDescriptor:desc];
+                int do_refit = ((jobs[i].flags & 4) != 0) && (jobs[i].handle != 0);
+                u64 need = (u64)sz.accelerationStructureSize;
+                if (need == 0) need = 256;
+                u64 scratch_sz = do_refit ? (u64)sz.refitScratchBufferSize : (u64)sz.buildScratchBufferSize;
+                if (scratch_sz > max_scratch) max_scratch = scratch_sz;
+                id<MTLAccelerationStructure> as = nil;
+                if (do_refit) {
+                    as = OBJ(jobs[i].handle);
+                    if (!as) continue;
+                } else {
+                    as = [device newAccelerationStructureWithSize:(NSUInteger)need];
+                    if (!as) continue;
+                    make_resident_rt(as);
+                    any_new = 1;
+                    jobs[i].handle = (u64)(uintptr_t)(__bridge_retained void *)as;
+                }
+                jobs[i].gpu_resource_id = as.gpuResourceID._impl;
+                jobs[i].as_size = need;
+                jobs[i].ok = 1;
+                if (jobs[i].flags & 2) any_dynamic = 1;
+                refits[valid_n] = (uint8_t)do_refit;
+                valid_n++;
+                [descs addObject:desc];
+                [asses addObject:as];
+            }
+            if (valid_n == 0) {
+                free(refits);
+                return 0;
+            }
+            if (any_new) commit_residency_rt();
+            id<MTLBuffer> scratch = ensure_rt_scratch(0, max_scratch);
+            if (!scratch) {
+                free(refits);
+                return 0;
+            }
+            os_unfair_lock_lock(&rt_queue_lock);
+            id<MTLCommandQueue> bq = rt_queue ? rt_queue : queue;
+            id<MTLCommandBuffer> cb = new_command_buffer(bq, 1, @"rt-blas-batch");
+            if (any_dynamic && event) {
+                u64 d_ser = atomic_load_explicit(&last_direct_serial, memory_order_acquire);
+                if (d_ser > 0 && event.signaledValue < d_ser) {
+                    [cb encodeWaitForEvent:event value:d_ser];
+                }
+            }
+            id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
+            if (rt_err_info > 0) enc.label = @"rt-blas-batch";
+            for (NSUInteger i = 0; i < valid_n; i++) {
+                if (refits[i]) {
+                    [enc refitAccelerationStructure:asses[i] descriptor:descs[i] destination:asses[i] scratchBuffer:scratch scratchBufferOffset:0];
+                } else {
+                    [enc buildAccelerationStructure:asses[i] descriptor:descs[i] scratchBuffer:scratch scratchBufferOffset:0];
+                }
+            }
+            [enc endEncoding];
+            u64 sig = 0;
+            if (rt_event) {
+                sig = atomic_fetch_add_explicit(&rt_event_val, 1, memory_order_acq_rel) + 1;
+                [cb encodeSignalEvent:rt_event value:sig];
+            }
+            atomic_fetch_add_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> _cb) {
+                if (_cb.status == MTLCommandBufferStatusError) {
+                    if (error_word) atomic_fetch_add(error_word, 1);
+                    if (sig) bump_shared_event(rt_event, sig);
+                    gpu_error(_cb.error);
+                    if (rt_err_info > 0) {
+                        static _Atomic u64 rbsaid;
+                        if (atomic_fetch_add(&rbsaid, 1) < 4) {
+                            fprintf(stderr, "macbox_metal: rt BLAS batch command buffer failed: code %ld, %s\n",
+                                    (long)_cb.error.code, _cb.error.localizedDescription.UTF8String ?: "?");
+                            log_encoder_infos(_cb.error);
+                        }
+                    }
+                }
+                atomic_fetch_sub_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
+            }];
+            [cb commit];
+            os_unfair_lock_unlock(&rt_queue_lock);
+            free(refits);
+            if (a->flags & 1) {
+                [cb waitUntilCompleted];
+                if (cb.status == MTLCommandBufferStatusError) {
+                    gpu_error(cb.error);
+                    return 0;
+                }
+            }
+            a->ok = 1;
+            return 0;
+        }
+
         MTLAccelerationStructureDescriptor *desc = nil;
         if (a->kind == 0) {
             const struct rt_geom_desc *geoms = (const struct rt_geom_desc *)(uintptr_t)a->geoms_ptr;
@@ -4148,12 +4517,12 @@ static NTSTATUS rt_build(void *p)
                 NSMutableArray<id<MTLAccelerationStructure>> *blases = [NSMutableArray arrayWithCapacity:(NSUInteger)a->blas_count];
                 for (u64 i = 0; i < a->blas_count; i++) {
                     id<MTLAccelerationStructure> b = OBJ(bh[i]);
-                    if (b) [blases addObject:b];
+                    if (!b) return 0; // Never shift subsequent BLAS indices on a nil handle.
+                    [blases addObject:b];
                 }
                 inst_desc.instancedAccelerationStructures = blases;
             }
-            inst_desc.usage = MTLAccelerationStructureUsagePreferFastBuild
-                | ((a->flags & 2) ? MTLAccelerationStructureUsageRefit : MTLAccelerationStructureUsageNone);
+            inst_desc.usage = rt_tlas_usage(a->flags);
             desc = inst_desc;
         }
         MTLAccelerationStructureSizes sz = [device accelerationStructureSizesWithDescriptor:desc];
@@ -4202,28 +4571,15 @@ static NTSTATUS rt_build(void *p)
             a->header_handle = (u64)(uintptr_t)(__bridge_retained void *)hdr;
             a->header_gpu_va = hdr.gpuAddress;
             commit_residency_rt();
+        } else if (a->kind == 0 && !do_refit) {
+            commit_residency_rt();
         }
-
-        if (!rt_queue) {
-            pthread_mutex_lock(&submit_lock);
-            if (!rt_queue) {
-                rt_queue = [device newCommandQueue];
-                if (rt_queue && residency_rt && !residency_detach) [rt_queue addResidencySet:residency_rt];
-                if (rt_queue && residency) [rt_queue addResidencySet:residency];
-                if (rt_queue && residency_wraps) [rt_queue addResidencySet:residency_wraps];
-                if (rt_queue && residency_recent) [rt_queue addResidencySet:residency_recent];
-            }
-            if (!rt_event) rt_event = [device newSharedEvent];
-            pthread_mutex_unlock(&submit_lock);
-        }
-        if (gpu_dead()) return 0;
 
         id<MTLCommandBuffer> cb = nil;
-        int rt_err_info = error_info_level();
         if (a->kind == 1) {
+            pthread_mutex_lock(&submit_lock);
             u64 wait_val = atomic_load_explicit(&rt_event_val, memory_order_acquire);
             u64 prev_waited = atomic_load_explicit(&rt_event_waited, memory_order_relaxed);
-            pthread_mutex_lock(&submit_lock);
             cb = new_command_buffer(queue, 1, do_refit ? @"rt-tlas-refit" : @"rt-tlas-build");
             if (queue_order_event && queue_order_seq > 0) {
                 [cb encodeWaitForEvent:queue_order_event value:queue_order_seq];
@@ -4242,9 +4598,17 @@ static NTSTATUS rt_build(void *p)
             [enc endEncoding];
             u64 rt_qseq = queue_order_event ? ++queue_order_seq : 0;
             if (rt_qseq > 0) [cb encodeSignalEvent:queue_order_event value:rt_qseq];
+            u64 tsig = 0;
+            if (rt_tlas_event) {
+                tsig = atomic_fetch_add_explicit(&rt_tlas_event_val, 1, memory_order_acq_rel) + 1;
+                [cb encodeSignalEvent:rt_tlas_event value:tsig];
+            }
             [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                 if (done.status == MTLCommandBufferStatusError) {
+                    if (error_word) atomic_fetch_add(error_word, 1);
                     if (rt_qseq > 0) bump_shared_event(queue_order_event, rt_qseq);
+                    if (tsig) bump_shared_event(rt_tlas_event, tsig);
+                    gpu_error(done.error);
                     if (rt_err_info > 0) {
                         static _Atomic u64 rtsaid;
                         if (atomic_fetch_add(&rtsaid, 1) < 4) {
@@ -4261,6 +4625,12 @@ static NTSTATUS rt_build(void *p)
             os_unfair_lock_lock(&rt_queue_lock);
             id<MTLCommandQueue> bq = rt_queue ? rt_queue : queue;
             cb = new_command_buffer(bq, 1, do_refit ? @"rt-blas-refit" : @"rt-blas-build");
+            if ((a->flags & 2) && event) {
+                u64 d_ser = atomic_load_explicit(&last_direct_serial, memory_order_acquire);
+                if (d_ser > 0 && event.signaledValue < d_ser) {
+                    [cb encodeWaitForEvent:event value:d_ser];
+                }
+            }
             id<MTLAccelerationStructureCommandEncoder> enc = [cb accelerationStructureCommandEncoder];
             if (rt_err_info > 0) enc.label = do_refit ? @"rt-blas-refit" : @"rt-blas-build";
             if (do_refit) {
@@ -4269,15 +4639,17 @@ static NTSTATUS rt_build(void *p)
                 [enc buildAccelerationStructure:as descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
             }
             [enc endEncoding];
-            u64 blas_sig = 0;
+            u64 sig = 0;
             if (rt_event) {
-                blas_sig = atomic_fetch_add_explicit(&rt_event_val, 1, memory_order_acq_rel) + 1;
-                [cb encodeSignalEvent:rt_event value:blas_sig];
+                sig = atomic_fetch_add_explicit(&rt_event_val, 1, memory_order_acq_rel) + 1;
+                [cb encodeSignalEvent:rt_event value:sig];
             }
             atomic_fetch_add_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
             [cb addCompletedHandler:^(id<MTLCommandBuffer> _cb) {
                 if (_cb.status == MTLCommandBufferStatusError) {
-                    if (rt_event && blas_sig > 0) bump_shared_event(rt_event, blas_sig);
+                    if (error_word) atomic_fetch_add(error_word, 1);
+                    if (sig) bump_shared_event(rt_event, sig);
+                    gpu_error(_cb.error);
                     if (rt_err_info > 0) {
                         static _Atomic u64 rbsaid;
                         if (atomic_fetch_add(&rbsaid, 1) < 4) {
@@ -4739,6 +5111,7 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
     u64 d0 = last_direct_serial;
     u64 c0 = last_compute_serial;
     u64 rt0 = atomic_load_explicit(&rt_event_val, memory_order_acquire);
+    u64 rtt0 = atomic_load_explicit(&rt_tlas_event_val, memory_order_acquire);
 
     int revoked = atomic_load_explicit(&gpu_revoked, memory_order_acquire);
     int all_drained = 0;
@@ -4746,16 +5119,19 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
         if (event && d0 > 0 && event.signaledValue < d0) [event waitUntilSignaledValue:d0 timeoutMS:250];
         if (compute_event && c0 > 0 && compute_event.signaledValue < c0) [compute_event waitUntilSignaledValue:c0 timeoutMS:250];
         if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) [rt_event waitUntilSignaledValue:rt0 timeoutMS:100];
+        if (rt_tlas_event && rtt0 > 0 && rt_tlas_event.signaledValue < rtt0) [rt_tlas_event waitUntilSignaledValue:rtt0 timeoutMS:100];
         all_drained = 1;
         if (event && d0 > 0 && event.signaledValue < d0) all_drained = 0;
         if (compute_event && c0 > 0 && compute_event.signaledValue < c0) all_drained = 0;
         if (rt_event && rt0 > 0 && rt_event.signaledValue < rt0) all_drained = 0;
+        if (rt_tlas_event && rtt0 > 0 && rt_tlas_event.signaledValue < rtt0) all_drained = 0;
     }
 
     s0 = last_serial;
     d0 = last_direct_serial;
     c0 = last_compute_serial;
     rt0 = atomic_load_explicit(&rt_event_val, memory_order_acquire);
+    rtt0 = atomic_load_explicit(&rt_tlas_event_val, memory_order_acquire);
     u64 max_d = s0 > d0 ? s0 : d0;
     u64 max_c = s0 > c0 ? s0 : c0;
     u64 bumped = 0;
@@ -4763,6 +5139,7 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
     bumped += (u64)bump_shared_event(queue_order_event, queue_order_seq + 1024);
     bumped += (u64)bump_shared_event(compute_event, max_c + 1024);
     bumped += (u64)bump_shared_event(rt_event, rt0 + 1024);
+    bumped += (u64)bump_shared_event(rt_tlas_event, rtt0 + 1024);
     bumped += (u64)bump_shared_event(ap_ready_ev, ap_ready_seq + 1024);
     bumped += (u64)bump_shared_event(ap_done_ev, ap_done_seq + 1024);
     if (s0 > 0) mark_serial_done(s0);
