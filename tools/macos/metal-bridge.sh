@@ -1803,6 +1803,25 @@ static CGFloat window_scale(void)
 
 static void fgp_reset_bias(void);
 
+// The display's refresh period in ns (0 = unknown), read on the main thread
+// whenever the layer is fitted. Frame generation quantises its hold of the
+// paced real frame to this grid (see fg_quantised_hold).
+static _Atomic u64 fg_refresh_ns;
+
+static void fg_query_refresh(void)
+{
+    NSView *view = (__bridge NSView *)metal_view;
+    NSWindow *window = [view isKindOfClass:[NSView class]] ? view.window : nil;
+    NSScreen *screen = window.screen ?: NSScreen.mainScreen;
+    double s = 0.0;
+    if (screen) {
+        s = screen.minimumRefreshInterval;
+        if (!(s > 0.0) && screen.maximumFramesPerSecond > 0) s = 1.0 / (double)screen.maximumFramesPerSecond;
+    }
+    u64 ns = (s >= 0.002 && s <= 0.050) ? (u64)(s * 1e9) : 0;
+    atomic_store_explicit(&fg_refresh_ns, ns, memory_order_relaxed);
+}
+
 // The layer's size in pixels from its bounds and its window's scale, on the
 // main thread; set as its drawable size when it differs (the window was
 // resized or moved to a screen of another scale).
@@ -1829,6 +1848,7 @@ static CGSize fit_layer(void)
             fgp_reset_bias();
         }
         size = layer.drawableSize;
+        fg_query_refresh();
     });
     return size;
 }
@@ -2723,6 +2743,170 @@ static void fg_idle_note(double report_s, u64 interp_shown)
             idle_s);
 }
 
+// FG pacing base: the title's own frame cadence, from the GPU end times of the
+// one present command buffer each title frame commits (the interpolation
+// buffer on the async path, the present buffer otherwise). Intervals between
+// present() calls include the time present() was held up by our own paced
+// presents (the worker's drawables, the hold of the previous real frame), so a
+// single late frame could feed back into the hold that delayed it: hold 24 ms
+// rounds to two refreshes at 60 Hz, the period grows to 50 ms, the estimate
+// follows, and the pipeline locks at 20 FPS. MACBOX_FG_PACE_SOURCE=present
+// restores the present-interval estimate.
+static os_unfair_lock fg_cad_lock = OS_UNFAIR_LOCK_INIT;
+static double fg_cad_last_end, fg_cad_ema, fg_cad_at;
+static double fg_present_dt_ema = 1.0 / 30.0;
+
+static void fg_note_title_frame(id<MTLCommandBuffer> done)
+{
+    if (!mfx_fg_enabled || done.status != MTLCommandBufferStatusCompleted) return;
+    double end = done.GPUEndTime;
+    if (!(end > 0.0)) return;
+    os_unfair_lock_lock(&fg_cad_lock);
+    if (fg_cad_last_end > 0.0 && end > fg_cad_last_end) {
+        double d = end - fg_cad_last_end;
+        if (d > 0.25) {
+            fg_cad_ema = 0.0;
+        } else {
+            if (d < 0.008) d = 0.008;
+            if (d > 0.125) d = 0.125;
+            fg_cad_ema = fg_cad_ema > 0.0 ? 0.85 * fg_cad_ema + 0.15 * d : d;
+        }
+    }
+    if (end > fg_cad_last_end) fg_cad_last_end = end;
+    fg_cad_at = CACurrentMediaTime();
+    os_unfair_lock_unlock(&fg_cad_lock);
+}
+
+// Seconds per title frame, or 0 while there is no recent estimate.
+static double fg_title_cadence(void)
+{
+    os_unfair_lock_lock(&fg_cad_lock);
+    double e = fg_cad_ema, at = fg_cad_at;
+    os_unfair_lock_unlock(&fg_cad_lock);
+    if (!(e > 0.0) || CACurrentMediaTime() - at > 0.25) return 0.0;
+    return e;
+}
+
+// Updates `fg_ema_dt` (the pacing base) for an interpolated frame whose
+// previous one was `elapsed_s` ago. Under the submit lock.
+static void fg_update_pace_base(double elapsed_s)
+{
+    static int src_present = -1;
+    if (src_present < 0) {
+        const char *e = getenv("MACBOX_FG_PACE_SOURCE");
+        src_present = e && !strcasecmp(e, "present");
+    }
+    if (elapsed_s > 0.25) {
+        fg_need_reset = 1;
+        fg_present_dt_ema = 1.0 / 30.0;
+    } else {
+        double clamped_e = elapsed_s < 0.008 ? 0.008 : (elapsed_s > 0.125 ? 0.125 : elapsed_s);
+        fg_present_dt_ema = 0.85 * fg_present_dt_ema + 0.15 * clamped_e;
+    }
+    double cad = src_present ? 0.0 : fg_title_cadence();
+    fg_ema_dt = cad > 0.0 ? cad : fg_present_dt_ema;
+}
+
+static double fg_refresh_interval(void)
+{
+    static double env_s = -1.0;
+    if (env_s < 0.0) {
+        const char *e = getenv("MACBOX_FG_REFRESH_HZ");
+        double hz = e ? atof(e) : 0.0;
+        env_s = (hz >= 20.0 && hz <= 500.0) ? 1.0 / hz : 0.0;
+    }
+    if (env_s > 0.0) return env_s;
+    u64 ns = atomic_load_explicit(&fg_refresh_ns, memory_order_relaxed);
+    return ns ? (double)ns * 1e-9 : (1.0 / 60.0);
+}
+
+// The hold before the paced real frame, on the display's refresh grid:
+// `n` refreshes minus a small margin, so `afterMinimumDuration:` lands on the
+// n-th refresh and never slips to the next one. `n` is the nearest whole
+// number of refreshes to `ratio * base_dt`, but only one refresh unless the
+// base frame lasts at least three, so a 33 ms base at 60 Hz always holds one
+// refresh (16.7/16.7) and can never turn into a two-refresh hold and a 50 ms
+// period. MACBOX_FG_HOLD_GRID=0 restores the unquantised hold.
+static double fg_quantised_hold(double base_dt, double ratio, double max_hold)
+{
+    static int grid_cfg = -1;
+    if (grid_cfg < 0) {
+        const char *e = getenv("MACBOX_FG_HOLD_GRID");
+        grid_cfg = !(e && (!strcmp(e, "0") || !strcasecmp(e, "off") || !strcasecmp(e, "false")));
+    }
+    double hold;
+    if (!grid_cfg) {
+        hold = base_dt * ratio;
+        if (hold > max_hold) hold = max_hold;
+    } else {
+        double p = fg_refresh_interval();
+        static double said_p;
+        if (fabs(p - said_p) > 1e-5) {
+            said_p = p;
+            fprintf(stderr, "macbox_metal: fg pacing grid: refresh %.2f ms, hold quantised to it\n", p * 1000.0);
+        }
+        double margin = 0.04 * p;
+        double target = base_dt * ratio;
+        int n = (int)floor(target / p + 0.5);
+        int n_max = (int)floor(base_dt / p) - 1;
+        if (n_max < 1) n_max = 1;
+        if (n < 1) n = 1;
+        if (n > n_max) n = n_max;
+        hold = n * p - margin;
+        if (hold > max_hold) {
+            int n_cap = (int)floor((max_hold + margin) / p);
+            hold = n_cap >= 1 ? n_cap * p - margin : max_hold;
+        }
+    }
+    if (hold < 0.004) hold = 0.004;
+    return hold;
+}
+
+// The `afterMinimumDuration:` for the paced real frame of an interpolated
+// pair, from `fg_ema_dt`; records it for the `fg pacing` line. Under the
+// submit lock.
+static double fg_pace_hold(void)
+{
+    static double pace_ratio = -1.0;
+    if (pace_ratio < 0.0) {
+        const char *pr = getenv("MACBOX_FG_PACE_RATIO");
+        double v = pr ? atof(pr) : 0.48;
+        pace_ratio = (v >= 0.20 && v <= 0.55) ? v : 0.48;
+    }
+    // opt/ab-perf: the 15.5 ms cap for slow base frames showed an interpolated
+    // frame for ~16 ms and the real one for the rest of the base frame (a 1:3
+    // cadence at 15-20 base FPS, i.e. visible judder). `MACBOX_FG_MAX_HOLD_MS`
+    // sets the cap (default 45 ms: an even cadence down to ~11 base FPS);
+    // `MACBOX_FG_MAX_HOLD_MS=15.5` restores the old behaviour.
+    static double max_hold_cfg = -1.0;
+    if (max_hold_cfg < 0.0) {
+        const char *mh = getenv("MACBOX_FG_MAX_HOLD_MS");
+        double v = mh ? atof(mh) : 45.0;
+        max_hold_cfg = (v >= 4.0 && v <= 100.0) ? v * 1e-3 : 0.045;
+    }
+    static int auto_bias_cfg = -1;
+    if (auto_bias_cfg < 0) {
+        const char *ab = getenv("MACBOX_FG_AUTO_BIAS");
+        auto_bias_cfg = !(ab && (!strcmp(ab, "0") || !strcasecmp(ab, "off") || !strcasecmp(ab, "false")));
+    }
+    double half_dt = fg_quantised_hold(fg_ema_dt, pace_ratio, max_hold_cfg);
+    double bias = auto_bias_cfg ? fgp_current_bias() : 0.0;
+    double pace_dt = half_dt + bias;
+    // Keep total hold at least 8 ms below fg_ema_dt so the 3-drawable ring
+    // releases the prior interpolated drawable before the next frame finishes
+    // GPU work (preventing GPU starvation in lighter / higher-FPS scenes).
+    double ring_cap = fg_ema_dt - 0.008;
+    if (ring_cap < half_dt) ring_cap = half_dt;
+    if (pace_dt > ring_cap) pace_dt = ring_cap;
+    if (pace_dt > max_hold_cfg + 0.035) pace_dt = max_hold_cfg + 0.035;
+    os_unfair_lock_lock(&fgp_lock);
+    fgp_hold_sum += pace_dt;
+    fgp_bias_sum += (pace_dt - half_dt);
+    fgp_hold_n++;
+    os_unfair_lock_unlock(&fgp_lock);
+    return pace_dt;
+}
+
 static void fgp_note(int kind, double t, double req_hold_s)
 {
     int do_report = 0;
@@ -3306,6 +3490,7 @@ struct ap_job {
     id<MTLRenderPipelineState> pipe;
     u64 ready_val;
     u64 done_val;
+    u64 wait_val;
     double pace_dt;
 };
 
@@ -3321,6 +3506,10 @@ static int ap_started;
 static int ap_has_job;
 static int ap_working;
 static struct ap_job ap_pending;
+// The largest `done_val` of a job the worker has taken. A taken job always
+// signals its `done_val` (or the nop path does), so every wait up to this
+// value is satisfied without depending on later work. Under `ap_lock`.
+static u64 ap_taken_done;
 
 static void *ap_worker_main(void *unused)
 {
@@ -3336,6 +3525,7 @@ static void *ap_worker_main(void *unused)
         ap_pending.ov_c = nil;
         ap_pending.pipe = nil;
         ap_has_job = 0;
+        if (job.done_val > ap_taken_done) ap_taken_done = job.done_val;
         ap_working = 1;
         pthread_cond_broadcast(&ap_cv);
         pthread_mutex_unlock(&ap_lock);
@@ -3492,10 +3682,39 @@ static void ap_drain(void)
     pthread_mutex_unlock(&ap_lock);
 }
 
+// Hands a frame to the present worker without waiting for it. While the
+// worker is still busy with an earlier frame (typically waiting in
+// `nextDrawable`) and has not yet taken the one before this, that stale
+// frame is replaced: its interpolated and paced presents are skipped (counted
+// as `fg_skipped`) instead of parking the submit thread, which would stall the
+// GPU behind our own pacing.
+//
+// Replacing is only safe while this job's interpolation buffer (already
+// committed on `queue`) does not wait for the stale job's `done_val`. It
+// waits for `wait_val`, the `done_val` of the job two frames back. If that
+// job was itself replaced (two replacements in a row) and the worker has not
+// taken anything at or past it, the only job left that can signal
+// `wait_val` is this one, and this one's `ready_val` comes from the buffer
+// that waits: a cycle on the GPU that ends in a command buffer timeout. So
+// replace only when `wait_val <= ap_taken_done`; otherwise wait until the
+// worker takes the pending job (no GPU dependency, at most one
+// `nextDrawable` timeout). MACBOX_FG_ENQUEUE_BLOCK=1 restores waiting always.
 static void ap_enqueue(struct ap_job job)
 {
+    static int block_cfg = -1;
+    if (block_cfg < 0) {
+        const char *e = getenv("MACBOX_FG_ENQUEUE_BLOCK");
+        block_cfg = e && (!strcmp(e, "1") || !strcasecmp(e, "on") || !strcasecmp(e, "true"));
+    }
     pthread_mutex_lock(&ap_lock);
-    while (ap_has_job) pthread_cond_wait(&ap_cv, &ap_lock);
+    if (block_cfg) {
+        while (ap_has_job) pthread_cond_wait(&ap_cv, &ap_lock);
+    } else {
+        while (ap_has_job && job.wait_val > ap_taken_done) pthread_cond_wait(&ap_cv, &ap_lock);
+    }
+    if (ap_has_job) {
+        atomic_fetch_add(&fgp_fg_skipped, 1);
+    }
     ap_pending = job;
     ap_has_job = 1;
     pthread_cond_broadcast(&ap_cv);
@@ -3586,47 +3805,11 @@ static NTSTATUS present(void *p)
                                 double elapsed_s = (fg_prev_time_ns > 0 && now_fg > fg_prev_time_ns)
                                     ? (double)(now_fg - fg_prev_time_ns) * 1e-9 : (1.0 / 30.0);
                                 fg_prev_time_ns = now_fg;
-                                if (elapsed_s > 0.25) {
-                                    fg_need_reset = 1;
-                                    fg_ema_dt = 1.0 / 30.0;
-                                } else {
-                                    double clamped_e = elapsed_s < 0.008 ? 0.008 : (elapsed_s > 0.125 ? 0.125 : elapsed_s);
-                                    fg_ema_dt = 0.85 * fg_ema_dt + 0.15 * clamped_e;
-                                }
+                                fg_update_pace_base(elapsed_s);
                                 float dt = (fg_snap_dt > 0.0f && isfinite(fg_snap_dt)) ? fg_snap_dt : (float)elapsed_s;
                                 if (dt < 0.004f) dt = 0.004f;
                                 if (dt > 0.25f) dt = 0.25f;
-                                static double ap_pace_ratio = -1.0;
-                                if (ap_pace_ratio < 0.0) {
-                                    const char *pr = getenv("MACBOX_FG_PACE_RATIO");
-                                    double v = pr ? atof(pr) : 0.48;
-                                    ap_pace_ratio = (v >= 0.20 && v <= 0.55) ? v : 0.48;
-                                }
-                                static double ap_max_hold_cfg = -1.0;
-                                if (ap_max_hold_cfg < 0.0) {
-                                    const char *mh = getenv("MACBOX_FG_MAX_HOLD_MS");
-                                    double v = mh ? atof(mh) : 45.0;
-                                    ap_max_hold_cfg = (v >= 4.0 && v <= 100.0) ? v * 1e-3 : 0.045;
-                                }
-                                static int ap_auto_bias_cfg = -1;
-                                if (ap_auto_bias_cfg < 0) {
-                                    const char *ab = getenv("MACBOX_FG_AUTO_BIAS");
-                                    ap_auto_bias_cfg = !(ab && (!strcmp(ab, "0") || !strcasecmp(ab, "off") || !strcasecmp(ab, "false")));
-                                }
-                                double half_dt = fg_ema_dt * ap_pace_ratio;
-                                if (half_dt < 0.004) half_dt = 0.004;
-                                if (half_dt > ap_max_hold_cfg) half_dt = ap_max_hold_cfg;
-                                double bias = ap_auto_bias_cfg ? fgp_current_bias() : 0.0;
-                                double pace_dt = half_dt + bias;
-                                double ring_cap = fg_ema_dt - 0.008;
-                                if (ring_cap < half_dt) ring_cap = half_dt;
-                                if (pace_dt > ring_cap) pace_dt = ring_cap;
-                                if (pace_dt > ap_max_hold_cfg + 0.035) pace_dt = ap_max_hold_cfg + 0.035;
-                                os_unfair_lock_lock(&fgp_lock);
-                                fgp_hold_sum += pace_dt;
-                                fgp_bias_sum += (pace_dt - half_dt);
-                                fgp_hold_n++;
-                                os_unfair_lock_unlock(&fgp_lock);
+                                double pace_dt = fg_pace_hold();
 
                                 float mv_sx = fg_mv_scale_custom ? fg_mv_sx : fg_snap_mv_sx;
                                 float mv_sy = fg_mv_scale_custom ? fg_mv_sy : fg_snap_mv_sy;
@@ -3638,6 +3821,7 @@ static NTSTATUS present(void *p)
                                 if (queue_order_event && queue_order_seq > 0) {
                                     [cb_interp encodeWaitForEvent:queue_order_event value:queue_order_seq];
                                 }
+                                u64 slot_wait_val = ap_slot_done_val[slot];
                                 if (ap_slot_done_val[slot] > 0) {
                                     [cb_interp encodeWaitForEvent:ap_done_ev value:ap_slot_done_val[slot]];
                                 }
@@ -3722,6 +3906,7 @@ static NTSTATUS present(void *p)
                                         }
                                     } else if (done.status == MTLCommandBufferStatusCompleted
                                                && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
+                                        fg_note_title_frame(done);
                                         if (st_on) note_gpu_gap(done, "the present of frame", shown, committed, prev_committed);
                                         if (gpu_word) {
                                             u64 cb_ns = (u64)((done.GPUEndTime - done.GPUStartTime) * 1e9);
@@ -3751,6 +3936,7 @@ static NTSTATUS present(void *p)
                                 job.pipe = apipe;
                                 job.ready_val = ready_val;
                                 job.done_val = done_val;
+                                job.wait_val = slot_wait_val;
                                 job.pace_dt = pace_dt;
                                 ap_enqueue(job);
 
@@ -3880,59 +4066,11 @@ static NTSTATUS present(void *p)
                                 double elapsed_s = (fg_prev_time_ns > 0 && now_fg > fg_prev_time_ns)
                                     ? (double)(now_fg - fg_prev_time_ns) * 1e-9 : (1.0 / 30.0);
                                 fg_prev_time_ns = now_fg;
-                                if (elapsed_s > 0.25) {
-                                    fg_need_reset = 1;
-                                    fg_ema_dt = 1.0 / 30.0;
-                                } else {
-                                    double clamped_e = elapsed_s < 0.008 ? 0.008 : (elapsed_s > 0.125 ? 0.125 : elapsed_s);
-                                    fg_ema_dt = 0.85 * fg_ema_dt + 0.15 * clamped_e;
-                                }
+                                fg_update_pace_base(elapsed_s);
                                 float dt = (fg_snap_dt > 0.0f && isfinite(fg_snap_dt)) ? fg_snap_dt : (float)elapsed_s;
                                 if (dt < 0.004f) dt = 0.004f;
                                 if (dt > 0.25f) dt = 0.25f;
-                                static double pace_ratio = -1.0;
-                                if (pace_ratio < 0.0) {
-                                    const char *pr = getenv("MACBOX_FG_PACE_RATIO");
-                                    double v = pr ? atof(pr) : 0.48;
-                                    pace_ratio = (v >= 0.20 && v <= 0.55) ? v : 0.48;
-                                }
-                                // Cap `afterMinimumDuration` to 15.5 ms (< 1 60Hz VSync tick) when base frames
-                                // exceed 36 ms so WindowServer releases the real drawable on the immediate next
-                                // VSync (`present_ms < 1 ms`) while keeping 2x FG active every single frame.
-                                // opt/ab-perf: the 15.5 ms cap for slow base frames showed an interpolated
-                                // frame for ~16 ms and the real one for the rest of the base frame (a 1:3
-                                // cadence at 15-20 base FPS, i.e. visible judder). `MACBOX_FG_MAX_HOLD_MS`
-                                // sets the cap (default 45 ms: an even cadence down to ~11 base FPS);
-                                // `MACBOX_FG_MAX_HOLD_MS=15.5` restores the old behaviour.
-                                static double max_hold_cfg = -1.0;
-                                if (max_hold_cfg < 0.0) {
-                                    const char *mh = getenv("MACBOX_FG_MAX_HOLD_MS");
-                                    double v = mh ? atof(mh) : 45.0;
-                                    max_hold_cfg = (v >= 4.0 && v <= 100.0) ? v * 1e-3 : 0.045;
-                                }
-                                static int auto_bias_cfg = -1;
-                                if (auto_bias_cfg < 0) {
-                                    const char *ab = getenv("MACBOX_FG_AUTO_BIAS");
-                                    auto_bias_cfg = !(ab && (!strcmp(ab, "0") || !strcasecmp(ab, "off") || !strcasecmp(ab, "false")));
-                                }
-                                double half_dt = fg_ema_dt * pace_ratio;
-                                double max_hold = max_hold_cfg;
-                                if (half_dt < 0.004) half_dt = 0.004;
-                                if (half_dt > max_hold) half_dt = max_hold;
-                                double bias = auto_bias_cfg ? fgp_current_bias() : 0.0;
-                                double pace_dt = half_dt + bias;
-                                // Keep total hold at least 8 ms below fg_ema_dt so the 3-drawable ring
-                                // releases the prior interpolated drawable before the next frame finishes
-                                // GPU work (preventing GPU starvation in lighter / higher-FPS scenes).
-                                double ring_cap = fg_ema_dt - 0.008;
-                                if (ring_cap < half_dt) ring_cap = half_dt;
-                                if (pace_dt > ring_cap) pace_dt = ring_cap;
-                                if (pace_dt > max_hold + 0.035) pace_dt = max_hold + 0.035;
-                                os_unfair_lock_lock(&fgp_lock);
-                                fgp_hold_sum += pace_dt;
-                                fgp_bias_sum += (pace_dt - half_dt);
-                                fgp_hold_n++;
-                                os_unfair_lock_unlock(&fgp_lock);
+                                double pace_dt = fg_pace_hold();
 
                                 // MTLFXFrameInterpolator expects motionVectorScale in inputWidth x inputHeight
                                 // pixel units and internally scales to outputWidth x outputHeight.
@@ -4151,6 +4289,7 @@ static NTSTATUS present(void *p)
         double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
         last_commit_at = committed;
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            fg_note_title_frame(done);
             if (st_on && done.status == MTLCommandBufferStatusCompleted && done.GPUEndTime > done.GPUStartTime)
                 note_gpu_gap(done, "the present of frame", shown, committed, prev_committed);
             if (done.status == MTLCommandBufferStatusError) {

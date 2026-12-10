@@ -220,6 +220,10 @@ Most users should just run `./macbox.sh` (which auto-detects RAM and picks the b
 | `MACBOX_METALFX_FG` | `0`, `1` | preset | MetalFX Frame Interpolation (`MTLFXFrameInterpolator`, macOS 15+). |
 | `MACBOX_FG_PACE_RATIO` | `0.20`..`0.55` | `0.48` | Target pacing ratio between interpolated and real frames under MetalFX FG. |
 | `MACBOX_FG_MAX_HOLD_MS` | `4.0`..`100.0` | `45.0` | Maximum target on-glass hold duration (ms) for paced frames under MetalFX FG so slow base frames stay symmetrically paced (~50/50) instead of 1:3 jitter. |
+| `MACBOX_FG_HOLD_GRID` | `0`, `1` | `1` | Quantise the FG hold to the display refresh grid (one refresh unless base frames last at least three); `0` uses the raw ratio × base frame time. |
+| `MACBOX_FG_REFRESH_HZ` | `20`..`500` | display | Refresh rate the FG hold is quantised to; by default read from the window's screen (60 Hz if unknown). |
+| `MACBOX_FG_PACE_SOURCE` | `gpu`, `present` | `gpu` | Base frame time for FG pacing: the GPU completion cadence of title frames, or `present` for the older present-interval estimate (includes the hold itself). |
+| `MACBOX_FG_ENQUEUE_BLOCK` | `0`, `1` | `0` | `1` makes the submit thread wait for the FG present worker; by default a stale queued frame is replaced and counted as `fg_skipped`. |
 | `MACBOX_FG_AUTO_BIAS` | `0`, `1` | `1` | Closed-loop on-glass FG pacing bias compensating macOS fullscreen Direct-to-Display `afterMinimumDuration` shortfall (~16.7 ms on 120 Hz ProMotion) while leaving windowed mode untouched. |
 | `MACBOX_METAL_VSYNC` | `0`, `1` | `1` | `0` sets `CAMetalLayer.displaySyncEnabled = NO` for uncapped presentation. |
 | `MACBOX_MAX_PENDING_PRESENTS` | `1`..`3` | `2` | Maximum queued asynchronous Metal present frames before backpressure waits. |
