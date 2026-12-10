@@ -817,13 +817,10 @@ impl Layout {
         if self.desc.swizzle == Swizzle::LINEAR {
             return Some((0, m.width as usize * n));
         }
-        let (mut lo, mut hi) = (usize::MAX, 0usize);
-        for x in 0..m.width {
-            let c = self.column(m, x) as usize;
-            lo = lo.min(c);
-            hi = hi.max(c + n);
-        }
-        (lo < hi).then_some((lo, hi))
+        // The non-XOR swizzle patterns place X bits in ascending address-bit
+        // order, so column offsets increase with X even across block boundaries.
+        let last = m.width.checked_sub(1)?;
+        Some((self.column(m, 0) as usize, self.column(m, last) as usize + n))
     }
 
     /// The rows (in elements, the same for every depth slice) of mip `mip`
@@ -2079,6 +2076,72 @@ mod tests {
         let l = Layout::new(&desc(64, 64, 1, 16, Swizzle::SW_64KB_D)).unwrap();
         assert_eq!(l.block, [64, 64, 1]);
         assert_eq!((l.size, l.alignment), (65536, 65536));
+    }
+
+    #[test]
+    fn row_column_bounds_match_a_full_column_scan() {
+        // Every supported non-XOR pattern places the X coordinate bits in
+        // increasing address-bit order, including the larger block bits.
+        for kind in 0..3 {
+            for block_log2 in [8, 12, 16] {
+                for element_log2 in 0..=4 {
+                    let axes = pattern(kind, element_log2, block_log2);
+                    assert!(axes[0].windows(2).all(|pair| pair[0] < pair[1]));
+                }
+            }
+        }
+        let widths = [1, 2, 3, 7, 15, 16, 17, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1024, 4096];
+        for swizzle in [
+            Swizzle::LINEAR, Swizzle::SW_256B_S, Swizzle::SW_256B_D,
+            Swizzle::SW_4KB_S, Swizzle::SW_4KB_D, Swizzle::SW_64KB_S, Swizzle::SW_64KB_D,
+        ] {
+            for element_bytes in [1, 2, 4, 8, 16] {
+                for width in widths {
+                    let base = desc(width, 31, 8, element_bytes, swizzle);
+                    let volume = matches!(swizzle, Swizzle::LINEAR | Swizzle::SW_4KB_S | Swizzle::SW_64KB_S)
+                        .then_some(Desc { dimension: Dimension::Tex3d, depth: 17, ..base });
+                    for d in std::iter::once(base).chain(volume) {
+                        let layout = Layout::new(&d).unwrap();
+                        for m in &layout.mips {
+                            let expected = if swizzle == Swizzle::LINEAR {
+                                (0, m.width as usize * element_bytes as usize)
+                            } else {
+                                let mut lo = usize::MAX;
+                                let mut hi = 0;
+                                for x in 0..m.width {
+                                    let at = layout.column(m, x) as usize;
+                                    lo = lo.min(at);
+                                    hi = hi.max(at + element_bytes as usize);
+                                }
+                                (lo, hi)
+                            };
+                            assert_eq!(layout.row_column_bounds(m), Some(expected), "{d:?} {m:?}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Run with `cargo test --release -p gdk-formats touched_rows_timing -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn touched_rows_timing() {
+        use std::{hint::black_box, time::Instant};
+        for width in [64, 512, 4096] {
+            let layout = Layout::new(&desc(width, 64, 1, 4, Swizzle::SW_64KB_S)).unwrap();
+            let ranges = [(0, 65536)];
+            let mut timings = Vec::new();
+            for _ in 0..9 {
+                let start = Instant::now();
+                for _ in 0..20_000 {
+                    black_box(layout.touched_rows(0, 0, black_box(&ranges)).unwrap());
+                }
+                timings.push(start.elapsed() / 20_000);
+            }
+            timings.sort_unstable();
+            println!("{width} columns: {:?} per call (median)", timings[4]);
+        }
     }
 
     #[test]
