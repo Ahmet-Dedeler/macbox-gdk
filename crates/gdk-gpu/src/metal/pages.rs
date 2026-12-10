@@ -618,9 +618,9 @@ pub(crate) fn unmap(id: u32, va: u64, len: u64, best: impl Fn(u64, u64) -> Optio
         }
     }
     o.ids[id as usize] = None;
-    for t in o.live() {
-        t.pair(id, 0, 0);
-    }
+    // Keep `t.pair(id, gpu, len)` live until `free_ids` runs after in-flight
+    // GPU work finishes, so shaders that already loaded `first + 2 * id` do
+    // not dereference a zeroed pair mid-execution.
     if was.covered {
         o.cover(was.va, was.len, -1);
     }
@@ -660,19 +660,22 @@ pub(crate) fn unmap_pair(id: u32) -> bool {
         return false;
     }
     o.ids[id as usize] = None;
-    for t in o.live() {
-        t.pair(id, 0, 0);
-    }
+    // Defer zeroing `t.pair(id, 0, 0)` until `free_ids` runs after GPU drain.
     true
 }
 
-/// Returns unmapped wrap ids to the free pool once no in-flight GPU work
-/// may still index their pairs.
+/// Zeroes and returns unmapped wrap ids to the free pool once no in-flight
+/// GPU work may still index their pairs.
 pub(crate) fn free_ids(ids: &[u32]) {
     if ids.is_empty() {
         return;
     }
     let mut o = owners();
+    for t in o.live() {
+        for &id in ids {
+            t.pair(id, 0, 0);
+        }
+    }
     o.free.extend(ids.iter().copied());
 }
 

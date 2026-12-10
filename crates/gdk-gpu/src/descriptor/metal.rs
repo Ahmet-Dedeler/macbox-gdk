@@ -61,6 +61,9 @@ pub(crate) unsafe fn write_entry(dst: *mut Entry, entry: Entry) {
     // SAFETY: `Entry` is `#[repr(C)]` of three `u64`s (8-byte aligned).
     let words = unsafe { &*(dst.cast::<[AtomicU64; 3]>()) };
     words[2].store(0, Ordering::Release);
+    // Prevent ARM64 from reordering the new `gpu`/`view` stores ahead of
+    // zeroing `metadata`, which would expose `(new_gpu, old_len)` to shaders.
+    std::sync::atomic::fence(Ordering::SeqCst);
     words[1].store(entry.view, Ordering::Relaxed);
     words[0].store(entry.gpu, Ordering::Relaxed);
     words[2].store(entry.metadata, Ordering::Release);

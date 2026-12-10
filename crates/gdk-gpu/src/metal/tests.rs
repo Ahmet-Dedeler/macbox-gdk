@@ -73,6 +73,100 @@ fn wrapped_memory_is_filled_then_copied_by_the_gpu_in_order() {
     m.release(w.handle);
 }
 
+/// A shader can read a mip view by resource ID even when its parent is in a private heap.
+/// Run with `MTL_SHADER_VALIDATION=1` and `MACBOX_METAL_RESIDENCY_DETACH=0` to check residency.
+#[test]
+fn indirectly_bound_mip_view_reads_the_selected_level() {
+    let Some(m) = bridge("indirectly_bound_mip_view_reads_the_selected_level") else { return };
+    const R32_UINT: u64 = 53;
+    let texture = m
+        .texture(TextureArgs {
+            kind: 2,
+            format: R32_UINT,
+            width: 8,
+            height: 8,
+            levels: 2,
+            usage: 1,
+            storage: 2,
+            ..Default::default()
+        })
+        .expect("private mipmapped texture");
+    let view = m
+        .texture_view(ViewArgs {
+            texture: texture.handle,
+            format: R32_UINT,
+            kind: 2,
+            level: 1,
+            levels: 1,
+            slices: 1,
+            ..Default::default()
+        })
+        .expect("mip view");
+    let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Inputs { texture2d<uint, access::read> mip; };
+kernel void main_cs(device const Inputs &inputs [[buffer(0)]], device uint &out [[buffer(1)]]) {
+    out = inputs.mip.read(uint2(0)).x;
+}
+"#;
+    let pipeline = m.compute_pipeline_msl(source, [1, 1, 1]).expect("read mip view");
+    let input = Memory::new(1 << 16);
+    let output = Memory::new(1 << 16);
+    input.bytes()[..8].copy_from_slice(&view.resource_id.to_le_bytes());
+    let upload_offset = 256;
+    input.words()[upload_offset / 4] = 12345;
+    let src = m.wrap(input.at, input.len).expect("input buffer");
+    let dst = m.wrap(output.at, output.len).expect("output buffer");
+    let errors = m.errors();
+    let mut stream = Stream::default();
+    stream.upload(src.handle, upload_offset as u64, 256, 1024, texture.handle, 1, 0, [0; 3], [4, 4, 1]);
+    stream.barrier();
+    stream.dispatch(pipeline.handle, pipeline.threads, (src.handle, dst.handle), &[], [1, 1, 1]);
+    let serial = m.submit(&mut stream).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), errors);
+    assert_eq!(output.words()[0], 12345);
+    for handle in [src.handle, dst.handle, view.handle, texture.handle, pipeline.handle] {
+        m.release(handle);
+    }
+}
+
+/// A shader can read a typed buffer view (`make_buffer_view`) by resource ID in an argument buffer.
+#[test]
+fn indirectly_bound_buffer_view_reads_value() {
+    let Some(m) = bridge("indirectly_bound_buffer_view_reads_value") else { return };
+    const R32_UINT: u64 = 53;
+    let backing = Memory::new(1 << 16);
+    backing.words()[0] = 67890;
+    let buf = m.wrap(backing.at, backing.len).expect("backing buffer");
+    let view = m.buffer_view(buf.handle, 0, 16, R32_UINT, 4).expect("typed buffer view");
+    let source = r#"
+#include <metal_stdlib>
+using namespace metal;
+struct Inputs { texture_buffer<uint, access::read> tb; };
+kernel void main_cs(device const Inputs &inputs [[buffer(0)]], device uint &out [[buffer(1)]]) {
+    out = inputs.tb.read(0u).x;
+}
+"#;
+    let pipeline = m.compute_pipeline_msl(source, [1, 1, 1]).expect("read buffer view");
+    let input = Memory::new(1 << 16);
+    let output = Memory::new(1 << 16);
+    input.bytes()[..8].copy_from_slice(&view.resource_id.to_le_bytes());
+    let src = m.wrap(input.at, input.len).expect("input buffer");
+    let dst = m.wrap(output.at, output.len).expect("output buffer");
+    let errors = m.errors();
+    let mut stream = Stream::default();
+    stream.dispatch(pipeline.handle, pipeline.threads, (src.handle, dst.handle), &[], [1, 1, 1]);
+    let serial = m.submit(&mut stream).expect("submit");
+    assert!(m.wait(serial, Duration::from_secs(5)) >= serial);
+    assert_eq!(m.errors(), errors);
+    assert_eq!(output.words()[0], 67890);
+    for handle in [src.handle, dst.handle, view.handle, buf.handle, pipeline.handle] {
+        m.release(handle);
+    }
+}
+
 /// Title memory the write watch guards is read-only when it is wrapped;
 /// Metal then maps it read-only for the GPU and drops its stores without
 /// an error. The backend's wraps open such pages meanwhile

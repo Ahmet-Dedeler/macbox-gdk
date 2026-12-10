@@ -667,6 +667,11 @@ fn upload_viewed() {
     } else {
         super::texture::refresh_untried(frame, &mut uploads)
     };
+    // Hold `BUILDING.read` across `take_late` and `enqueue_submit` so any
+    // concurrent `unwrap` / `unwrap_deferred` / `evict_cold_spans` taking
+    // `BUILDING.write` before sampling `pending_token()` always drains after
+    // these late descriptor blits are enqueued.
+    let _building = super::memory::BUILDING.read().unwrap_or_else(|e| e.into_inner());
     staging.extend(crate::descriptor::metal::take_late(&mut uploads));
     let elapsed = started.elapsed().as_nanos() as u64;
     UPLOAD_NS.fetch_add(elapsed, Ordering::Relaxed);

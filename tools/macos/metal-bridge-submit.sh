@@ -39,6 +39,10 @@ static NTSTATUS submit(void *p)
         u64 *clamped_at = NULL, *rect_offs = NULL;
         int saved_rfence_armed = rfence_armed;
         int saved_render_barrier = render_barrier_pending;
+        int cb_fence_armed = 0;
+        rfence_armed = 0;
+        render_barrier_pending = 0;
+        NSMutableArray *cb_unresident = nil;
         int detile_used_slots[16];
         int detile_used_n = 0;
         int detile_jobs_used_slots[16];
@@ -54,8 +58,15 @@ static NTSTATUS submit(void *p)
         id<MTLCommandBuffer> commands = new_command_buffer(
             target_queue, 0,
             err_info ? [NSString stringWithFormat:@"submit#%llu%s", (unsigned long long)(last_serial + 1), use_compute ? ":compute" : ""] : nil);
-        if (use_compute && last_upload_serial > done_contiguous) {
-            [commands encodeWaitForEvent:event value:last_upload_serial];
+        if (!use_compute && queue_order_event && queue_order_seq > 0) {
+            [commands encodeWaitForEvent:queue_order_event value:queue_order_seq];
+        } else if (use_compute) {
+            if (compute_event && last_compute_serial > 0) {
+                [commands encodeWaitForEvent:compute_event value:last_compute_serial];
+            }
+            if (last_upload_serial > done_contiguous) {
+                [commands encodeWaitForEvent:event value:last_upload_serial];
+            }
         }
         NSMutableArray *cb_retain = nil;
         u64 cur_cpipe = 0, cur_ch0 = 0, cur_ch1 = 0;
@@ -232,8 +243,8 @@ static NTSTATUS submit(void *p)
         } while (0)
 #define RESET_COMPUTE_CACHE() do { cur_cpipe = 0; cur_ch0 = 0; cur_ch1 = 0; cur_ctlab = 0; if (compute) err_cenc_used = 1; } while (0)
 #define RESET_RENDER_CACHE() do { cur_rpipe = 0; cur_rdstate = ~0ull; memset(cur_rh, 0, sizeof(cur_rh)); memset(cur_rtlab, 0, sizeof(cur_rtlab)); cur_has_raster = 0; cur_has_blend = 0; cur_has_sref = 0; cur_vp_n = 0; cur_sc_n = 0; memset(cur_vb_set, 0, sizeof(cur_vb_set)); } while (0)
-#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); err_cenc_used = 0; }
-#define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; }
+#define END_COMPUTE if (compute) { [compute updateFence:fence]; [compute endEncoding]; compute = nil; compute_dirty = 0; compute_wrote_since_enc = 0; ind_c_saw_barrier = 0; cb_fence_armed = 1; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; RESET_COMPUTE_CACHE(); err_cenc_used = 0; }
+#define END_BLIT if (blit) { [blit updateFence:fence]; [blit endEncoding]; blit = nil; depth_scratch_dirty = 0; cb_fence_armed = 1; rfence_armed = 0; render_barrier_pending = 0; gprof_cur = -1; }
 #define END_RENDER if (render) { [render updateFence:rfence afterStages:ALL_RENDER]; [render endEncoding]; render = nil; render_dirty = 0; rect_expanded_next = 0; pass_w = 0; pass_h = 0; has_cur_pass = 0; skip_next_pass = 0; rfence_armed = 1; gprof_cur = -1; RESET_RENDER_CACHE(); }
 #define COMPUTE if (!compute) { END_BLIT END_RENDER \
             if (gprof_sb && gprof_nsamp + 2 <= gprof_sb_cap && gprof_rc < GPROF_MAX_RECS) { \
@@ -251,7 +262,7 @@ static NTSTATUS submit(void *p)
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute == 1) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
                 gprof_cur = -1; \
             } \
-            [compute waitForFence:fence]; if (rfence_armed) [compute waitForFence:rfence]; st_cenc++; cb_encoded = 1; \
+            if (cb_fence_armed) [compute waitForFence:fence]; if (rfence_armed) [compute waitForFence:rfence]; st_cenc++; cb_encoded = 1; \
             if (__builtin_expect(err_info > 0, 0)) compute.label = [NSString stringWithFormat:@"compute#%llu", (unsigned long long)st_cenc]; \
             if (__builtin_expect(!fn_c_pipe || object_getClass(compute) != c_imp_cls, 0)) { \
                 c_imp_cls = object_getClass(compute); \
@@ -279,22 +290,24 @@ static NTSTATUS submit(void *p)
                 blit = [commands blitCommandEncoder]; \
                 gprof_cur = -1; \
             } \
-            [blit waitForFence:fence]; if (rfence_armed) [blit waitForFence:rfence]; st_benc++; cb_encoded = 1; \
+            if (cb_fence_armed) [blit waitForFence:fence]; if (rfence_armed) [blit waitForFence:rfence]; st_benc++; cb_encoded = 1; \
             if (__builtin_expect(err_info > 0, 0)) blit.label = [NSString stringWithFormat:@"blit#%llu", (unsigned long long)st_benc]; }
 #define FLUSH_RESIDENCY() do { commit_residency_added(st_on, &st_rcom, &st_rcom_ns, &st_r_ns, &st_rw_ns, &st_rr_ns); } while (0)
 #define FLUSH_PRE_MFX() do { \
-            if (render || rfence_armed) { BLIT END_BLIT } \
-            else { END_COMPUTE END_BLIT END_RENDER } \
+            END_COMPUTE END_BLIT END_RENDER \
             FLUSH_RESIDENCY(); \
             if (cb_encoded && !gpu_dead()) { \
                 id<MTLCommandBuffer> _pre_cb = commands; \
                 u64 _pre_ser = last_serial + 1; \
+                u64 _pre_qseq = (!use_compute && queue_order_event) ? ++queue_order_seq : 0; \
+                if (_pre_qseq > 0) [_pre_cb encodeSignalEvent:queue_order_event value:_pre_qseq]; \
                 double _pre_at = CACurrentMediaTime(), _pre_prev = last_commit_at; \
                 last_commit_at = _pre_at; \
                 [_pre_cb addCompletedHandler:^(id<MTLCommandBuffer> done) { \
                     if (done.status == MTLCommandBufferStatusError) { \
                         if (error_word) atomic_fetch_add(error_word, 1); \
                         report_error(done, _pre_ser); \
+                        if (_pre_qseq > 0) bump_shared_event(queue_order_event, _pre_qseq); \
                     } \
                     if (gpu_word && done.status == MTLCommandBufferStatusCompleted \
                         && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) { \
@@ -306,11 +319,26 @@ static NTSTATUS submit(void *p)
                 }]; \
                 attach_residency(_pre_cb); \
                 [_pre_cb commit]; \
-                commands = new_command_buffer(target_queue, 0, err_info ? [NSString stringWithFormat:@"submit#%llu:post-mfx", (unsigned long long)(last_serial + 1)] : nil); \
-                cb_encoded = 0; \
                 sub_cb_committed = 1; \
                 st_extra_cbs++; \
             } \
+            commands = nil; \
+            cb_encoded = 0; \
+            cb_fence_armed = 0; \
+            rfence_armed = 0; \
+            render_barrier_pending = 0; \
+        } while (0)
+#define START_POST_MFX_CB() do { \
+            commands = new_command_buffer(target_queue, 0, err_info ? [NSString stringWithFormat:@"submit#%llu:post-mfx", (unsigned long long)(last_serial + 1)] : nil); \
+            if (!use_compute && queue_order_event && queue_order_seq > 0) { \
+                [commands encodeWaitForEvent:queue_order_event value:queue_order_seq]; \
+            } else if (use_compute && compute_event && last_compute_serial > 0) { \
+                [commands encodeWaitForEvent:compute_event value:last_compute_serial]; \
+            } \
+            cb_encoded = 0; \
+            cb_fence_armed = 0; \
+            rfence_armed = 0; \
+            render_barrier_pending = 0; \
         } while (0)
         // Indirect commands + TLAB arguments: pre-size pooled scratch and TLAB
         // shared buffers in one pass so dispatches/draws use `setBufferOffset:`
@@ -1171,7 +1199,7 @@ static NTSTATUS submit(void *p)
                 st_renc++;
                 cb_encoded = 1;
                 RESET_RENDER_CACHE();
-                [render waitForFence:fence beforeStages:ALL_RENDER];
+                if (cb_fence_armed) [render waitForFence:fence beforeStages:ALL_RENDER];
                 if (rfence_armed) {
                     if (render_barrier_pending || !tbdr_pipeline) {
                         [render waitForFence:rfence beforeStages:ALL_RENDER];
@@ -2073,15 +2101,22 @@ static NTSTATUS submit(void *p)
                             mfx_temporal.depthReversed = (uflags & 0x8ull) != 0 ? YES : NO;
                             mfx_temporal.preExposure = (isfinite(pre_exp) && pre_exp > 0.0f) ? pre_exp : 1.0f;
                             mfx_temporal.reset = (reset || just_created) ? YES : NO;
-                            mfx_temporal.fence = fence;
+                            mfx_temporal.fence = nil;
                             // Encode MetalFX into its own retained command buffer so MetalFX's
                             // internal resources, ANE handoff, and completion handler are isolated
                             // from the title's unretained multi-pass command buffers.
                             id<MTLCommandBuffer> mfx_cb = new_command_buffer(queue, 1, @"mfx-temporal");
+                            if (queue_order_event && queue_order_seq > 0) {
+                                [mfx_cb encodeWaitForEvent:queue_order_event value:queue_order_seq];
+                            }
                             [mfx_temporal encodeToCommandBuffer:mfx_cb];
+                            u64 mfx_qseq = queue_order_event ? ++queue_order_seq : 0;
+                            if (mfx_qseq > 0) [mfx_cb encodeSignalEvent:queue_order_event value:mfx_qseq];
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
+                                    gpu_error(done.error);
+                                    if (mfx_qseq > 0) bump_shared_event(queue_order_event, mfx_qseq);
                                     static _Atomic u64 mfx_err_said;
                                     if (atomic_fetch_add(&mfx_err_said, 1) < 8) {
                                         say_memory("a MetalFX temporal GPU error");
@@ -2102,6 +2137,7 @@ static NTSTATUS submit(void *p)
                             }];
                             attach_residency(mfx_cb);
                             [mfx_cb commit];
+                            START_POST_MFX_CB();
                             sub_cb_committed = 1;
                             st_extra_cbs++;
                             // Copy / sharpen / RGB9E5-pack MetalFX output into the title's destination texture.
@@ -2242,12 +2278,19 @@ static NTSTATUS submit(void *p)
                             mfx_spatial.outputTexture = out_tex;
                             mfx_spatial.inputContentWidth = in_w;
                             mfx_spatial.inputContentHeight = in_h;
-                            mfx_spatial.fence = fence;
+                            mfx_spatial.fence = nil;
                             id<MTLCommandBuffer> mfx_cb = new_command_buffer(queue, 1, @"mfx-spatial");
+                            if (queue_order_event && queue_order_seq > 0) {
+                                [mfx_cb encodeWaitForEvent:queue_order_event value:queue_order_seq];
+                            }
                             [mfx_spatial encodeToCommandBuffer:mfx_cb];
+                            u64 mfx_sp_qseq = queue_order_event ? ++queue_order_seq : 0;
+                            if (mfx_sp_qseq > 0) [mfx_cb encodeSignalEvent:queue_order_event value:mfx_sp_qseq];
                             [mfx_cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
+                                    gpu_error(done.error);
+                                    if (mfx_sp_qseq > 0) bump_shared_event(queue_order_event, mfx_sp_qseq);
                                     static _Atomic u64 mfx_sp_err_said;
                                     if (atomic_fetch_add(&mfx_sp_err_said, 1) < 8) {
                                         say_memory("a MetalFX spatial GPU error");
@@ -2268,6 +2311,7 @@ static NTSTATUS submit(void *p)
                             }];
                             attach_residency(mfx_cb);
                             [mfx_cb commit];
+                            START_POST_MFX_CB();
                             sub_cb_committed = 1;
                             st_extra_cbs++;
                             id<MTLComputePipelineState> fp = mfx_finish_pipeline(dst_rgb9e5 ? 1 : 0);
@@ -2421,9 +2465,14 @@ static NTSTATUS submit(void *p)
                             fg.aspectRatio = aspect > 0.0f ? aspect : ((float)out_t.width / (float)out_t.height);
                             fg.shouldResetHistory = reset_hist ? YES : NO;
                             fg.depthReversed = depth_rev ? YES : NO;
-                            fg.fence = fence;
+                            fg.fence = nil;
                             id<MTLCommandBuffer> mfx_cb = new_command_buffer(queue, 1, @"mfx-fg");
+                            if (queue_order_event && queue_order_seq > 0) {
+                                [mfx_cb encodeWaitForEvent:queue_order_event value:queue_order_seq];
+                            }
                             [fg encodeToCommandBuffer:mfx_cb];
+                            u64 mfx_fg_qseq = queue_order_event ? ++queue_order_seq : 0;
+                            if (mfx_fg_qseq > 0) [mfx_cb encodeSignalEvent:queue_order_event value:mfx_fg_qseq];
                             fg.colorTexture = nil;
                             fg.prevColorTexture = nil;
                             fg.depthTexture = nil;
@@ -2434,6 +2483,8 @@ static NTSTATUS submit(void *p)
                                 (void)fg;
                                 if (done.status == MTLCommandBufferStatusError) {
                                     if (error_word) atomic_fetch_add(error_word, 1);
+                                    gpu_error(done.error);
+                                    if (mfx_fg_qseq > 0) bump_shared_event(queue_order_event, mfx_fg_qseq);
                                     static _Atomic u64 fg_err_said;
                                     if (atomic_fetch_add(&fg_err_said, 1) < 8) {
                                         say_memory("a MetalFX frame interpolator GPU error");
@@ -2454,6 +2505,7 @@ static NTSTATUS submit(void *p)
                             }];
                             attach_residency(mfx_cb);
                             [mfx_cb commit];
+                            START_POST_MFX_CB();
                             sub_cb_committed = 1;
                             st_extra_cbs++;
                             encoded = 1;
@@ -2624,10 +2676,17 @@ static NTSTATUS submit(void *p)
                     td.hazardTrackingMode = MTLHazardTrackingModeUntracked;
                     tmp_t = [device newTextureWithDescriptor:td];
                     if (!tmp_t) break;
+                    make_resident(tmp_t);
+                    commit_residency_added_now();
+                    if (!cb_unresident) cb_unresident = [NSMutableArray new];
+                    [cb_unresident addObject:tmp_t];
                     blit_src = tmp_t;
                     if (dst_t.pixelFormat != fmt) {
                         id<MTLTexture> v = [tmp_t newTextureViewWithPixelFormat:dst_t.pixelFormat];
                         if (!v) break;
+                        make_resident(v);
+                        commit_residency_added_now();
+                        [cb_unresident addObject:v];
                         blit_src = v;
                     }
                     if (!cb_retain) cb_retain = [NSMutableArray new];
@@ -2680,10 +2739,11 @@ static NTSTATUS submit(void *p)
                     renc.label = [NSString stringWithFormat:@"resolve#%llu(%lux%lu)",
                                   (unsigned long long)(st_renc + 1), (unsigned long)sw, (unsigned long)sh];
                 }
-                [renc waitForFence:fence beforeStages:ALL_RENDER];
+                if (cb_fence_armed) [renc waitForFence:fence beforeStages:ALL_RENDER];
                 if (rfence_armed) [renc waitForFence:rfence beforeStages:ALL_RENDER];
                 [renc updateFence:fence afterStages:ALL_RENDER];
                 [renc endEncoding];
+                cb_fence_armed = 1;
                 rfence_armed = 0;
                 render_barrier_pending = 0;
                 st_renc++;
@@ -2737,6 +2797,7 @@ static NTSTATUS submit(void *p)
 #undef END_COMPUTE
 #undef END_BLIT
 #undef END_RENDER
+#undef START_POST_MFX_CB
 #undef FLUSH_PRE_MFX
 #undef FLUSH_RESIDENCY
 #undef COMPUTE
@@ -2757,6 +2818,7 @@ static NTSTATUS submit(void *p)
                 rfence_armed = saved_rfence_armed;
                 render_barrier_pending = saved_render_barrier;
             }
+            for (id<MTLAllocation> al in cb_unresident) unmake_resident(al);
             free(gprof_recs); gprof_recs = NULL;
             if (gprof_slot >= 0) { atomic_store(&gprof_ring_busy[gprof_slot], 0); gprof_slot = -1; }
             gprof_handed_off = 1;
@@ -2830,6 +2892,14 @@ static NTSTATUS submit(void *p)
         gprof_handed_off = 1;
         u64 recs_count = recs_heap ? gprof_rc : 0;
         u64 nsamp_cap = recs_heap ? gprof_nsamp : 0;
+        if (gpu_dead()) {
+            for (id<MTLAllocation> al in cb_unresident) unmake_resident(al);
+            mark_serial_done(serial);
+            pthread_mutex_unlock(&submit_lock);
+            a->serial = serial;
+            a->ok = 1;
+            return 0;
+        }
         double committed = CACurrentMediaTime(), prev_committed = last_commit_at;
         last_commit_at = committed;
         if (use_compute) {
@@ -2840,6 +2910,8 @@ static NTSTATUS submit(void *p)
             last_direct_serial = serial;
             if (a->flags & 2) last_upload_serial = serial;
         }
+        u64 qseq = (!use_compute && queue_order_event) ? ++queue_order_seq : 0;
+        if (qseq > 0) [commands encodeSignalEvent:queue_order_event value:qseq];
         [commands addCompletedHandler:^(id<MTLCommandBuffer> done) {
             // Keep pooled scratch, TLAB, rect-expand, depth-sync, and transient view objects alive until the GPU finishes.
             (void)scratch;
@@ -2848,10 +2920,12 @@ static NTSTATUS submit(void *p)
             (void)depth_scratch;
             (void)detile_keep;
             (void)cb_retain;
+            for (id<MTLAllocation> al in cb_unresident) unmake_resident(al);
             if (done.status == MTLCommandBufferStatusError) {
                 if (error_word) atomic_fetch_add(error_word, 1);
                 report_error(done, serial);
                 bump_shared_event(use_compute ? compute_event : event, serial);
+                if (qseq > 0) bump_shared_event(queue_order_event, qseq);
             }
             if (gpu_word && done.status == MTLCommandBufferStatusCompleted
                 && done.GPUEndTime > done.GPUStartTime && (done.GPUEndTime - done.GPUStartTime) < 60.0) {
@@ -2958,13 +3032,6 @@ static NTSTATUS submit(void *p)
             }
             mark_serial_done(serial);
         }];
-        if (gpu_dead()) {
-            mark_serial_done(serial);
-            pthread_mutex_unlock(&submit_lock);
-            a->serial = serial;
-            a->ok = 1;
-            return 0;
-        }
         attach_residency(commands);
         DBG_MARK(9, at, 0, 0);
         u64 sub_pre_commit_ns = sub_enter_ns ? now_ns() : 0;
@@ -3009,6 +3076,7 @@ static NTSTATUS submit(void *p)
             }
             if (clamped_at) { free(clamped_at); clamped_at = NULL; }
             if (rect_offs) { free(rect_offs); rect_offs = NULL; }
+            for (id<MTLAllocation> al in cb_unresident) unmake_resident(al);
             a->bad = dbg_at;
             a->ok = 0;
             a->serial = 0xDEAD000200000000ull
@@ -3194,6 +3262,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         }
         k++;
     }
+    int new_tex_heap = 0;
     if (!t) {
         prune_heap_pool_locked(pool, is_rt ? 1 : (is_small ? 1 : 2), is_rt ? &res_rh_cnt : &res_th_cnt, is_rt ? &res_rh_bytes : &res_th_bytes);
         MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
@@ -3208,6 +3277,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         id<MTLHeap> h = [device newHeapWithDescriptor:hd];
         if (h) {
             make_resident(h);
+            new_tex_heap = 1;
             if (is_rt) {
                 atomic_fetch_add(&res_rh_cnt, 1);
                 atomic_fetch_add(&res_rh_bytes, (u64)h.allocatedSize);
@@ -3220,6 +3290,7 @@ static id<MTLTexture> alloc_private_texture(MTLTextureDescriptor *d)
         }
     }
     os_unfair_lock_unlock(&tex_heap_lock);
+    if (new_tex_heap) commit_residency_added_now();
     return t;
 }
 
@@ -3298,6 +3369,7 @@ static NTSTATUS make_texture(void *p)
         if (!t) return 0;
         if (!pooled) {
             make_resident(t);
+            commit_residency_added_now();
             atomic_fetch_add(&res_stex_cnt, 1);
             atomic_fetch_add(&res_stex_bytes, (u64)t.allocatedSize);
         }
@@ -3381,6 +3453,9 @@ static NTSTATUS make_view(void *p)
                                                      slices:NSMakeRange(a->slice, a->slices)
                                                     swizzle:s];
         if (!v) return 0;
+        // An argument buffer names the texture view itself by resource ID.
+        make_resident(v);
+        commit_residency_added_now();
         a->resource_id = v.gpuResourceID._impl;
         a->handle = hand_out(v);
         a->ok = 1;
@@ -3435,7 +3510,9 @@ static NTSTATUS make_buffer_view(void *p)
             t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->width * a->bytes_per_texel];
         }
         if (!t) return 0;
-        if (eager_residency_commit_on()) commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
+        // An argument buffer names the typed buffer view itself by resource ID.
+        make_resident(t);
+        commit_residency_added_now();
         a->resource_id = t.gpuResourceID._impl;
         a->handle = hand_out(t);
         a->ok = 1;
@@ -3517,7 +3594,7 @@ static NTSTATUS make_buffer(void *p)
                     }
                 }
                 os_unfair_lock_unlock(&buf_heap_lock);
-                if (new_buf_heap) commit_residency_main_now();
+                if (new_buf_heap) commit_residency_added_now();
             }
         }
         if (pooled) {
@@ -3530,7 +3607,7 @@ static NTSTATUS make_buffer(void *p)
             b = [device newBufferWithLength:a->len options:opts];
             if (!b) return 0;
             make_resident(b);
-            commit_residency_main_now();
+            commit_residency_added_now();
             atomic_fetch_add(&res_sbuf_cnt, 1);
             atomic_fetch_add(&res_sbuf_bytes, (u64)b.allocatedSize);
         }
@@ -3897,6 +3974,9 @@ static NTSTATUS rt_build(void *p)
             u64 prev_waited = atomic_load_explicit(&rt_event_waited, memory_order_relaxed);
             pthread_mutex_lock(&submit_lock);
             cb = new_command_buffer(queue, 1, do_refit ? @"rt-tlas-refit" : @"rt-tlas-build");
+            if (queue_order_event && queue_order_seq > 0) {
+                [cb encodeWaitForEvent:queue_order_event value:queue_order_seq];
+            }
             if (rt_event && wait_val > prev_waited) {
                 [cb encodeWaitForEvent:rt_event value:wait_val];
                 atomic_store_explicit(&rt_event_waited, wait_val, memory_order_release);
@@ -3908,11 +3988,13 @@ static NTSTATUS rt_build(void *p)
             } else {
                 [enc buildAccelerationStructure:as descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
             }
-            if (fence) [enc updateFence:fence];
             [enc endEncoding];
-            if (rt_err_info > 0) {
-                [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
-                    if (done.status == MTLCommandBufferStatusError) {
+            u64 rt_qseq = queue_order_event ? ++queue_order_seq : 0;
+            if (rt_qseq > 0) [cb encodeSignalEvent:queue_order_event value:rt_qseq];
+            [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                if (done.status == MTLCommandBufferStatusError) {
+                    if (rt_qseq > 0) bump_shared_event(queue_order_event, rt_qseq);
+                    if (rt_err_info > 0) {
                         static _Atomic u64 rtsaid;
                         if (atomic_fetch_add(&rtsaid, 1) < 4) {
                             fprintf(stderr, "macbox_metal: rt TLAS command buffer failed: code %ld, %s\n",
@@ -3920,8 +4002,8 @@ static NTSTATUS rt_build(void *p)
                             log_encoder_infos(done.error);
                         }
                     }
-                }];
-            }
+                }
+            }];
             [cb commit];
             pthread_mutex_unlock(&submit_lock);
         } else {
@@ -3936,18 +4018,22 @@ static NTSTATUS rt_build(void *p)
                 [enc buildAccelerationStructure:as descriptor:desc scratchBuffer:scratch scratchBufferOffset:0];
             }
             [enc endEncoding];
+            u64 blas_sig = 0;
             if (rt_event) {
-                u64 sig = atomic_fetch_add_explicit(&rt_event_val, 1, memory_order_acq_rel) + 1;
-                [cb encodeSignalEvent:rt_event value:sig];
+                blas_sig = atomic_fetch_add_explicit(&rt_event_val, 1, memory_order_acq_rel) + 1;
+                [cb encodeSignalEvent:rt_event value:blas_sig];
             }
             atomic_fetch_add_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
             [cb addCompletedHandler:^(id<MTLCommandBuffer> _cb) {
-                if (rt_err_info > 0 && _cb.status == MTLCommandBufferStatusError) {
-                    static _Atomic u64 rbsaid;
-                    if (atomic_fetch_add(&rbsaid, 1) < 4) {
-                        fprintf(stderr, "macbox_metal: rt BLAS command buffer failed: code %ld, %s\n",
-                                (long)_cb.error.code, _cb.error.localizedDescription.UTF8String ?: "?");
-                        log_encoder_infos(_cb.error);
+                if (_cb.status == MTLCommandBufferStatusError) {
+                    if (rt_event && blas_sig > 0) bump_shared_event(rt_event, blas_sig);
+                    if (rt_err_info > 0) {
+                        static _Atomic u64 rbsaid;
+                        if (atomic_fetch_add(&rbsaid, 1) < 4) {
+                            fprintf(stderr, "macbox_metal: rt BLAS command buffer failed: code %ld, %s\n",
+                                    (long)_cb.error.code, _cb.error.localizedDescription.UTF8String ?: "?");
+                            log_encoder_infos(_cb.error);
+                        }
                     }
                 }
                 atomic_fetch_sub_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
@@ -4423,6 +4509,7 @@ static void teardown_gpu_state(const char *why, int for_exit, u64 *out_drained, 
     u64 max_c = s0 > c0 ? s0 : c0;
     u64 bumped = 0;
     bumped += (u64)bump_shared_event(event, max_d + 1024);
+    bumped += (u64)bump_shared_event(queue_order_event, queue_order_seq + 1024);
     bumped += (u64)bump_shared_event(compute_event, max_c + 1024);
     bumped += (u64)bump_shared_event(rt_event, rt0 + 1024);
     bumped += (u64)bump_shared_event(ap_ready_ev, ap_ready_seq + 1024);
