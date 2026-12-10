@@ -1089,7 +1089,170 @@ static void stats_maybe_report_locked(void)
 #define SAY(field, ...) snprintf(field, sizeof(field), __VA_ARGS__)
 #define OBJ(handle) ((__bridge id)(void *)(uintptr_t)(handle))
 
-static u64 hand_out(id object) { return (u64)(uintptr_t)(__bridge_retained void *)object; }
+// Fault-address resolver (`MACBOX_METAL_ERROR_INFO>=1`): every MTLBuffer this
+// library hands out is tracked by GPU address (live ones by handle, released
+// ones in a ring). After a page fault the kernel writes a gpuEvent report with
+// the faulting GPU address; `fa_resolve` reads it and says whether that
+// address is inside a live buffer, inside one released shortly before, or in
+// a gap, and how far the nearest live buffers are.
+struct fa_ent { u64 gpu, len, va, born_ns, died_ns; unsigned kind; }; // kind: 0 wrap, 1 buffer, 2 heap buffer
+#define FA_DEAD 32768
+static os_unfair_lock fa_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary<NSNumber *, NSValue *> *fa_live;
+static struct fa_ent *fa_dead;
+static u64 fa_dead_n;
+static const char *fa_kind(unsigned k) { return k == 0 ? "wrap" : k == 1 ? "buffer" : "heap buffer"; }
+
+static void fa_note(id object, u64 handle)
+{
+    if (error_info_level() < 1 || ![object conformsToProtocol:@protocol(MTLBuffer)]) return;
+    id<MTLBuffer> b = (id<MTLBuffer>)object;
+    struct fa_ent e = { .gpu = b.gpuAddress, .len = (u64)b.length, .born_ns = now_ns() };
+    if (b.label == WRAP_LABEL) {
+        e.kind = 0;
+        e.va = (u64)(uintptr_t)b.contents;
+    } else {
+        e.kind = b.heap ? 2 : 1;
+    }
+    NSValue *v = [NSValue valueWithBytes:&e objCType:@encode(struct fa_ent)];
+    os_unfair_lock_lock(&fa_lock);
+    if (!fa_live) fa_live = [NSMutableDictionary new];
+    fa_live[@(handle)] = v;
+    os_unfair_lock_unlock(&fa_lock);
+}
+
+static void fa_drop(u64 handle)
+{
+    if (error_info_level() < 1) return;
+    os_unfair_lock_lock(&fa_lock);
+    NSValue *v = fa_live[@(handle)];
+    if (v) {
+        if (!fa_dead) fa_dead = calloc(FA_DEAD, sizeof(*fa_dead));
+        if (fa_dead) {
+            struct fa_ent *d = &fa_dead[fa_dead_n++ % FA_DEAD];
+            [v getValue:d size:sizeof(*d)];
+            d->died_ns = now_ns();
+        }
+        [fa_live removeObjectForKey:@(handle)];
+    }
+    os_unfair_lock_unlock(&fa_lock);
+}
+
+static void fa_lookup(u64 addr, u64 fault_ns, u64 serial, const char *detail)
+{
+    struct fa_ent in = {0}, below = {0}, above = {0}, dead[3];
+    int has_in = 0, has_below = 0, has_above = 0, ndead = 0;
+    u64 live_n = 0;
+    os_unfair_lock_lock(&fa_lock);
+    live_n = fa_live.count;
+    for (NSValue *v in fa_live.objectEnumerator) {
+        struct fa_ent e;
+        [v getValue:&e size:sizeof(e)];
+        if (addr >= e.gpu && addr - e.gpu < e.len) {
+            in = e; has_in = 1;
+        } else if (e.gpu + e.len <= addr) {
+            if (!has_below || e.gpu + e.len > below.gpu + below.len) { below = e; has_below = 1; }
+        } else if (!has_above || e.gpu < above.gpu) {
+            above = e; has_above = 1;
+        }
+    }
+    // Released buffers that covered the address, newest first.
+    u64 total = fa_dead_n < FA_DEAD ? fa_dead_n : FA_DEAD;
+    for (u64 i = 0; fa_dead && i < total && ndead < 3; i++) {
+        struct fa_ent *d = &fa_dead[(fa_dead_n - 1 - i) % FA_DEAD];
+        if (addr >= d->gpu && addr - d->gpu < d->len) dead[ndead++] = *d;
+    }
+    os_unfair_lock_unlock(&fa_lock);
+    fprintf(stderr, "macbox_metal: fault address 0x%llx for command buffer %llu (%s; %llu live buffers tracked)\n",
+            addr, serial, detail, live_n);
+    if (has_in) {
+        fprintf(stderr, "macbox_metal:   inside live %s gpu=0x%llx len=%llu at +%llu (%llu bytes before its end)",
+                fa_kind(in.kind), in.gpu, in.len, addr - in.gpu, in.gpu + in.len - addr);
+        if (in.kind == 0) fprintf(stderr, ", title va 0x%llx", in.va + (addr - in.gpu));
+        fprintf(stderr, ", made %.1f s before the fault\n", (double)(fault_ns - in.born_ns) / 1e9);
+    } else {
+        fprintf(stderr, "macbox_metal:   in no live tracked buffer\n");
+        if (has_below) {
+            fprintf(stderr, "macbox_metal:   nearest below: %s gpu=0x%llx len=%llu ends %llu bytes before the address",
+                    fa_kind(below.kind), below.gpu, below.len, addr - (below.gpu + below.len));
+            if (below.kind == 0) fprintf(stderr, " (title va 0x%llx..0x%llx)", below.va, below.va + below.len);
+            fprintf(stderr, "\n");
+        }
+        if (has_above) {
+            fprintf(stderr, "macbox_metal:   nearest above: %s gpu=0x%llx len=%llu starts %llu bytes after the address",
+                    fa_kind(above.kind), above.gpu, above.len, above.gpu - addr);
+            if (above.kind == 0) fprintf(stderr, " (title va 0x%llx..0x%llx)", above.va, above.va + above.len);
+            fprintf(stderr, "\n");
+        }
+    }
+    for (int i = 0; i < ndead; i++) {
+        double ago = ((double)fault_ns - (double)dead[i].died_ns) / 1e6;
+        fprintf(stderr, "macbox_metal:   released %s covered it: gpu=0x%llx len=%llu at +%llu",
+                fa_kind(dead[i].kind), dead[i].gpu, dead[i].len, addr - dead[i].gpu);
+        if (dead[i].kind == 0) fprintf(stderr, ", title va 0x%llx", dead[i].va + (addr - dead[i].gpu));
+        fprintf(stderr, ", released %.1f ms %s the error was reported\n", ago < 0 ? -ago : ago, ago < 0 ? "after" : "before");
+    }
+}
+
+// Finds the gpuEvent report the kernel wrote for a fault reported at
+// `fault_ns` and resolves its address; tries again once if the report is
+// not there yet.
+static void fa_resolve(u64 fault_ns, u64 serial, int attempt)
+{
+    if (error_info_level() < 1) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            static os_unfair_lock used_lock = OS_UNFAIR_LOCK_INIT;
+            static NSMutableSet<NSString *> *used;
+            NSString *dir = @"/Library/Logs/DiagnosticReports";
+            NSFileManager *fm = NSFileManager.defaultManager;
+            NSDate *since = [NSDate dateWithTimeIntervalSinceNow:-(8.0 + 3.0 * attempt)];
+            NSString *best = nil;
+            NSDate *best_at = nil;
+            os_unfair_lock_lock(&used_lock);
+            if (!used) used = [NSMutableSet new];
+            for (NSString *name in [fm contentsOfDirectoryAtPath:dir error:nil]) {
+                if (![name hasPrefix:@"gpuEvent-"] || ![name hasSuffix:@".ips"] || [used containsObject:name]) continue;
+                NSDate *at = [fm attributesOfItemAtPath:[dir stringByAppendingPathComponent:name] error:nil].fileModificationDate;
+                if (!at || [at compare:since] == NSOrderedAscending) continue;
+                // The oldest unused report in the window belongs to the oldest unresolved fault.
+                if (!best_at || [at compare:best_at] == NSOrderedAscending) { best = name; best_at = at; }
+            }
+            if (best) [used addObject:best];
+            os_unfair_lock_unlock(&used_lock);
+            NSString *text = best ? [NSString stringWithContentsOfFile:[dir stringByAppendingPathComponent:best]
+                                                              encoding:NSUTF8StringEncoding error:nil] : nil;
+            NSRange f = text ? [text rangeOfString:@"\"bif0_fault\":{"] : NSMakeRange(NSNotFound, 0);
+            if (f.location == NSNotFound) {
+                if (attempt < 1) {
+                    fa_resolve(fault_ns, serial, attempt + 1);
+                } else {
+                    fprintf(stderr, "macbox_metal: fault address for command buffer %llu unknown: %s\n", serial,
+                            best ? "the gpuEvent report has no bif0_fault" : "no new gpuEvent report in /Library/Logs/DiagnosticReports");
+                }
+                return;
+            }
+            NSString *rest = [text substringFromIndex:f.location + f.length];
+            NSRange close = [rest rangeOfString:@"}"];
+            NSString *body = close.location == NSNotFound ? rest : [rest substringToIndex:close.location];
+            NSRange a = [body rangeOfString:@"\"address\":"];
+            if (a.location == NSNotFound) {
+                fprintf(stderr, "macbox_metal: fault address for command buffer %llu unknown: %s has no address\n", serial, best.UTF8String);
+                return;
+            }
+            u64 addr = strtoull([body substringFromIndex:a.location + a.length].UTF8String, NULL, 10);
+            NSString *detail = [NSString stringWithFormat:@"%@: %@", best, [body stringByReplacingOccurrencesOfString:@"\"" withString:@""]];
+            fa_lookup(addr, fault_ns, serial, detail.UTF8String);
+        }
+    });
+}
+
+static u64 hand_out(id object)
+{
+    u64 handle = (u64)(uintptr_t)(__bridge_retained void *)object;
+    fa_note(object, handle);
+    return handle;
+}
 
 static u64 host_mem_bytes, host_wire_limit_bytes;
 static _Atomic u64 wrap_refused_total;
@@ -4019,6 +4182,7 @@ struct release_args { u64 handle; };
 static NTSTATUS release_handle(void *p)
 {
     struct release_args *a = p;
+    fa_drop(a->handle);
     @autoreleasepool {
         id object = (__bridge_transfer id)(void *)(uintptr_t)a->handle;
         // Heap-backed resources stay resident via their owning MTLHeap, and
@@ -6152,6 +6316,10 @@ static void report_error(id<MTLCommandBuffer> done, u64 serial)
     static _Atomic u64 said, said_code1;
     NSError *e = done.error;
     gpu_error(e);
+    if (e.code == 3) {
+        static _Atomic u64 resolved;
+        if (atomic_fetch_add(&resolved, 1) < 64) fa_resolve(now_ns(), serial, 0);
+    }
     if (e.code == 1) {
         if (atomic_fetch_add(&said_code1, 1) >= 4) return;
     } else if (atomic_fetch_add(&said, 1) >= 10) {
