@@ -811,6 +811,21 @@ impl Layout {
         )
     }
 
+    /// Bounds of a row's columns relative to its start.
+    fn row_column_bounds(&self, m: &Mip) -> Option<(usize, usize)> {
+        let n = self.desc.element_bytes as usize;
+        if self.desc.swizzle == Swizzle::LINEAR {
+            return Some((0, m.width as usize * n));
+        }
+        let (mut lo, mut hi) = (usize::MAX, 0usize);
+        for x in 0..m.width {
+            let c = self.column(m, x) as usize;
+            lo = lo.min(c);
+            hi = hi.max(c + n);
+        }
+        (lo < hi).then_some((lo, hi))
+    }
+
     /// The rows (in elements, the same for every depth slice) of mip `mip`
     /// of array slice `slice` (3D: 0) whose tiled bytes overlap `ranges`
     /// (byte offsets into the texture's memory, sorted and disjoint), and
@@ -834,20 +849,7 @@ impl Layout {
         let n = self.desc.element_bytes as usize;
         let linear = self.desc.swizzle == Swizzle::LINEAR;
         // A row's bytes lie in [row start + lo, row start + hi).
-        let (lo, hi) = if linear {
-            (0, m.width as usize * n)
-        } else {
-            let (mut lo, mut hi) = (usize::MAX, 0usize);
-            for x in 0..m.width {
-                let c = self.column(m, x) as usize;
-                lo = lo.min(c);
-                hi = hi.max(c + n);
-            }
-            if lo >= hi {
-                return None;
-            }
-            (lo, hi)
-        };
+        let (lo, hi) = self.row_column_bounds(m)?;
         let start = |z: u32, y: u32| {
             let (s, inner) = self.split(first + z);
             let base = u64::from(s) * self.slice_size + m.offset;
@@ -904,20 +906,7 @@ impl Layout {
         }
         let n = self.desc.element_bytes as usize;
         let linear = self.desc.swizzle == Swizzle::LINEAR;
-        let (lo, hi) = if linear {
-            (0, m.width as usize * n)
-        } else {
-            let (mut lo, mut hi) = (usize::MAX, 0usize);
-            for x in 0..m.width {
-                let c = self.column(m, x) as usize;
-                lo = lo.min(c);
-                hi = hi.max(c + n);
-            }
-            if lo >= hi {
-                return None;
-            }
-            (lo, hi)
-        };
+        let (lo, hi) = self.row_column_bounds(m)?;
         let (s, inner) = self.split(slice);
         let base = u64::from(s) * self.slice_size + m.offset;
         let row_start = |y: u32| -> usize {
@@ -2090,6 +2079,45 @@ mod tests {
         let l = Layout::new(&desc(64, 64, 1, 16, Swizzle::SW_64KB_D)).unwrap();
         assert_eq!(l.block, [64, 64, 1]);
         assert_eq!((l.size, l.alignment), (65536, 65536));
+    }
+
+    #[test]
+    fn touched_row_bands_agree_with_the_combined_row_range() {
+        let cases = [
+            desc(16, 8, 1, 4, Swizzle::LINEAR),
+            desc(83, 31, 6, 1, Swizzle::SW_256B_S),
+            Desc { depth: 3, ..desc(70, 70, 4, 16, Swizzle::SW_4KB_S) },
+            Desc {
+                dimension: Dimension::Tex3d,
+                depth: 16,
+                ..desc(64, 32, 7, 4, Swizzle::SW_4KB_S)
+            },
+        ];
+        for d in cases {
+            let layout = Layout::new(&d).unwrap();
+            let slices = if d.dimension == Dimension::Tex3d { 1 } else { d.depth };
+            for slice in 0..slices {
+                for mip in 0..d.mips {
+                    for part in 0..8 {
+                        let start = layout.size as usize * part / 8;
+                        let end = layout.size as usize * (part + 1) / 8;
+                        let ranges = [(start, end)];
+                        let (rows, bytes) = layout.touched_rows(mip, slice, &ranges).unwrap();
+                        let bands = layout.touched_row_bands(mip, slice, &ranges, u32::MAX).unwrap();
+                        let expected = if rows.is_empty() { vec![] } else { vec![(rows, bytes)] };
+                        assert_eq!(bands, expected, "{d:?} slice {slice} mip {mip} part {part}");
+                    }
+                }
+            }
+        }
+
+        let layout = Layout::new(&desc(16, 8, 1, 4, Swizzle::LINEAR)).unwrap();
+        let ranges = [(0, 1), (1024, 1025)];
+        assert_eq!(
+            layout.touched_row_bands(0, 0, &ranges, 2).unwrap(),
+            vec![(0..1, 0..64), (4..5, 1024..1088)]
+        );
+        assert_eq!(layout.touched_row_bands(0, 0, &ranges, 3).unwrap(), vec![(0..5, 0..1088)]);
     }
 
     #[test]
