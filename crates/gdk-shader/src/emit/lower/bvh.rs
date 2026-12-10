@@ -216,40 +216,65 @@ impl Lower<'_> {
 
     /// The four result dwords of `ray` against the node `node` points to.
     fn bvh_lanes(&mut self, nodes: &Nodes, node: V, ray: &Ray) -> Result<[V; 4], Why> {
-        let (w, head) = self.node_dwords(nodes, 0, 16, None)?;
         let c = self.cur;
         let seven = self.s.m.i32(7);
+        let six = self.s.m.i32(6);
+        let none = self.s.m.i32(INVALID);
         let ty = self.s.m.bin(c, Bin::And, node, seven);
-        // The rest of a box32 node, read only for one.
-        let five = self.s.m.i32(5);
-        let is32 = self.s.m.cmp(c, pred::EQ, ty, five);
-        let at = self.begin_guarded(Some(is32));
-        let tail = match self.node_dwords(nodes, 16, 12, head) {
-            Ok((t, _)) => t,
+        // Only types 0..=3 (triangle) and 4..=5 (box16/box32) touch node memory;
+        // invalid sentinels (7) and instance nodes (6) skip the 64-byte load entirely.
+        let valid = self.s.m.cmp(c, pred::IULT, ty, six);
+        let at_valid = self.begin_guarded(Some(valid));
+        let (w_head, head) = match self.node_dwords(nodes, 0, 16, None) {
+            Ok(v) => v,
             Err(why) => {
-                self.end_guarded(at, &[]);
+                self.end_guarded(at_valid, &[]);
                 return Err(why);
             }
         };
-        let zero = self.s.m.i32(0);
-        let pairs: Vec<(V, V)> = tail.iter().map(|&t| (t, zero)).collect();
-        let tail = self.end_guarded(at, &pairs);
-        let w: Vec<V> = w.into_iter().chain(tail).collect();
         let c = self.cur;
         let four = self.s.m.i32(4);
-        let six = self.s.m.i32(6);
-        let is_tri = self.s.m.cmp(c, pred::IULT, ty, four);
-        let t6 = self.s.m.bin(c, Bin::And, ty, six);
-        let is_box = self.s.m.cmp(c, pred::EQ, t6, four);
-        let none = self.s.m.i32(INVALID);
+        // Inside `ty < 6`, `ty >= 4` cleanly partitions box (4, 5) vs triangle (0..=3).
+        let is_box = self.s.m.cmp(c, pred::IUGE, ty, four);
+        let box_blk = self.s.m.new_block();
+        let tri_blk = self.s.m.new_block();
+        let join_blk = self.s.m.new_block();
+        self.s.m.terminate(c, super::Term::CondBr(is_box, box_blk, tri_blk));
 
-        let at_box = self.begin_guarded(Some(is_box));
-        let boxes = self.bvh_box(&w, ty, ray);
-        let boxes = self.end_guarded(at_box, &boxes.map(|x| (x, none)));
+        // Box branch (may load tail dwords 16..28 for box32): scope mem_cache.
+        self.mem_cache.push_guard();
+        self.cur = box_blk;
+        let box_res = match self.bvh_box_node(nodes, &w_head, head, ty, ray) {
+            Ok(r) => r,
+            Err(why) => {
+                let _ = self.mem_cache.pop_guard();
+                self.cur = join_blk;
+                self.end_guarded(at_valid, &[]);
+                return Err(why);
+            }
+        };
+        let box_end = self.cur;
+        self.s.m.terminate(box_end, super::Term::Br(join_blk));
+        let saved_miss = self.mem_cache.pop_guard();
+        let box_miss = self.mem_cache.cur_miss();
 
-        let at_tri = self.begin_guarded(Some(is_tri));
-        let tri = self.bvh_triangle(&w, ty, ray);
-        let out = self.end_guarded(at_tri, &std::array::from_fn::<_, 4, _>(|k| (tri[k], boxes[k])));
+        // Triangle branch (reads only `w_head[0..16]`, no memory ops).
+        self.mem_cache.set_cur_miss(saved_miss);
+        self.cur = tri_blk;
+        let tri_res = self.bvh_triangle(&w_head, ty, ray);
+        let tri_end = self.cur;
+        self.s.m.terminate(tri_end, super::Term::Br(join_blk));
+
+        self.cur = join_blk;
+        self.mem_cache.set_cur_miss(box_miss);
+        self.mem_cache_join_guard(tri_end, box_end, join_blk, saved_miss);
+        let i32t = self.s.t.i32;
+        let inner: [V; 4] = std::array::from_fn(|k| {
+            let phi = self.s.m.phi(join_blk, i32t);
+            self.s.m.set_phi(phi, vec![(box_res[k], box_end), (tri_res[k], tri_end)]);
+            phi
+        });
+        let out = self.end_guarded(at_valid, &inner.map(|x| (x, none)));
         Ok(std::array::from_fn(|k| out[k]))
     }
 
@@ -353,9 +378,16 @@ impl Lower<'_> {
         out
     }
 
-    /// The child pointers of a box node (`w`: its 28 dwords, past 16 zero
-    /// unless box32), sorted by distance.
-    fn bvh_box(&mut self, w: &[V], ty: V, ray: &Ray) -> [V; 4] {
+    /// The child pointers of a box node (`w_head`: its first 16 dwords; tail
+    /// dwords 16..28 are loaded only on the `box32` branch), sorted by distance.
+    fn bvh_box_node(
+        &mut self,
+        nodes: &Nodes,
+        w_head: &[V],
+        head: Option<Lookup>,
+        ty: V,
+        ray: &Ray,
+    ) -> Result<[V; 4], Why> {
         let c = self.cur;
         let four = self.s.m.i32(4);
         let is16 = self.s.m.cmp(c, pred::EQ, ty, four);
@@ -365,36 +397,36 @@ impl Lower<'_> {
             self.s.m.f32(f32::NEG_INFINITY.to_bits()),
         );
         let none = self.s.m.i32(INVALID);
-        let mut child = [none; 4];
-        let mut key = [zero; 4];
         let fast = self.x.mac.fast_math;
-        if fast {
-            let inv_pos: [V; 3] =
-                std::array::from_fn(|a| self.s.m.cmp(c, pred::OGE, ray.inv[a], zero));
-            let b16 = self.s.m.new_block();
-            let b32 = self.s.m.new_block();
-            let merge = self.s.m.new_block();
-            self.s.m.terminate(c, super::Term::CondBr(is16, b16, b32));
-            let eval_branch = |l: &mut Self, blk: usize, is_f16: bool| -> ([V; 4], [V; 4]) {
-                l.cur = blk;
-                let mut ch = [none; 4];
-                let mut ky = [zero; 4];
-                for i in 0..4 {
-                    let mut b = [zero; 6];
-                    for (j, x) in b.iter_mut().enumerate() {
-                        *x = if is_f16 {
-                            let half = w[4 + 3 * i + j / 2];
-                            let half = if j % 2 == 1 {
-                                let k16 = l.s.m.i32(16);
-                                l.s.m.bin(blk, Bin::LShr, half, k16)
-                            } else {
-                                half
-                            };
-                            l.f16_to_f32(blk, half)
+        let inv_pos: [V; 3] =
+            std::array::from_fn(|a| self.s.m.cmp(c, pred::OGE, ray.inv[a], zero));
+        let b16 = self.s.m.new_block();
+        let b32 = self.s.m.new_block();
+        let merge = self.s.m.new_block();
+        self.s.m.terminate(c, super::Term::CondBr(is16, b16, b32));
+        let eval_branch = |l: &mut Self, w: &[V], is_f16: bool| -> ([V; 4], [V; 4], usize) {
+            let blk = l.cur;
+            let mut ch = [none; 4];
+            let mut ky = [zero; 4];
+            for i in 0..4 {
+                // min xyz, max xyz.
+                let mut b = [zero; 6];
+                for (j, x) in b.iter_mut().enumerate() {
+                    *x = if is_f16 {
+                        // f16 pairs: minx|miny, minz|maxx, maxy|maxz.
+                        let half = w[4 + 3 * i + j / 2];
+                        let half = if j % 2 == 1 {
+                            let k16 = l.s.m.i32(16);
+                            l.s.m.bin(blk, Bin::LShr, half, k16)
                         } else {
-                            l.as_float(w[4 + 6 * i + j])
+                            half
                         };
-                    }
+                        l.f16_to_f32(blk, half)
+                    } else {
+                        l.as_float(w[4 + 6 * i + j])
+                    };
+                }
+                if fast {
                     let (mut near, mut far) = (zero, ray.extent);
                     for a in 0..3 {
                         // Use `(b - origin) * inv` rather than `fmad(b, inv, -origin*inv)`:
@@ -423,112 +455,96 @@ impl Lower<'_> {
                     let hit = l.s.m.bin(blk, Bin::And, hit, valid);
                     ch[i] = l.s.m.select(blk, hit, w[i], none);
                     ky[i] = near;
-                }
-                l.s.m.terminate(blk, super::Term::Br(merge));
-                (ch, ky)
-            };
-            let (c16, k16) = eval_branch(self, b16, true);
-            let (c32, k32) = eval_branch(self, b32, false);
-            self.cur = merge;
-            let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
-            let mut ch: [V; 4] = std::array::from_fn(|i| {
-                let p = self.s.m.phi(merge, i32t);
-                self.s.m.set_phi(p, vec![(c16[i], b16), (c32[i], b32)]);
-                p
-            });
-            let mut ky: [V; 4] = std::array::from_fn(|i| {
-                let p = self.s.m.phi(merge, f32t);
-                self.s.m.set_phi(p, vec![(k16[i], b16), (k32[i], b32)]);
-                p
-            });
-            // GPURT's network emitted once after merging box16/box32:
-            // a valid child moves before a farther or invalid one.
-            for (a, b) in [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)] {
-                let valid_b = self.s.m.cmp(merge, pred::NE, ch[b], none);
-                let closer = self.s.m.cmp(merge, pred::OLT, ky[b], ky[a]);
-                let move_b = self.s.m.bin(merge, Bin::And, valid_b, closer);
-                let invalid_a = self.s.m.cmp(merge, pred::EQ, ch[a], none);
-                let swap = self.s.m.bin(merge, Bin::Or, move_b, invalid_a);
-                let (ca, cb) = (ch[a], ch[b]);
-                ch[a] = self.s.m.select(merge, swap, cb, ca);
-                ch[b] = self.s.m.select(merge, swap, ca, cb);
-                let (ka, kb) = (ky[a], ky[b]);
-                ky[a] = self.s.m.select(merge, swap, kb, ka);
-                ky[b] = self.s.m.select(merge, swap, ka, kb);
-            }
-            return ch;
-        }
-        {
-        for i in 0..4 {
-            // min xyz, max xyz.
-            let mut b = [zero; 6];
-            for (j, x) in b.iter_mut().enumerate() {
-                let wide = self.as_float(w[4 + 6 * i + j]);
-                // f16 pairs: minx|miny, minz|maxx, maxy|maxz.
-                let half = w[4 + 3 * i + j / 2];
-                let half = if j % 2 == 1 {
-                    let k16 = self.s.m.i32(16);
-                    self.s.m.bin(c, Bin::LShr, half, k16)
                 } else {
-                    half
-                };
-                let half = self.f16_to_f32(c, half);
-                *x = self.s.m.select(c, is16, half, wide);
-            }
-            let mut nan = self.s.m.bool(false);
-            let (mut near, mut far) = (zero, inf);
-            for a in 0..3 {
-                let dlo = self.s.m.bin(c, Bin::Sub, b[a], ray.origin[a]);
-                let dhi = self.s.m.bin(c, Bin::Sub, b[3 + a], ray.origin[a]);
-                let tlo = self.s.m.bin(c, Bin::Mul, dlo, ray.inv[a]);
-                let thi = self.s.m.bin(c, Bin::Mul, dhi, ray.inv[a]);
-                let pos = self.s.m.cmp(c, pred::OGE, ray.inv[a], zero);
-                let mut n = self.s.m.select(c, pos, tlo, thi);
-                let mut x = self.s.m.select(c, pos, thi, tlo);
-                // A ray in the plane (0 * inf) is not bounded by it.
-                for (t, d, open) in [(&mut n, [dlo, dhi], ninf), (&mut x, [dhi, dlo], inf)] {
-                    let d = self.s.m.select(c, pos, d[0], d[1]);
-                    let on = self.s.m.cmp(c, pred::OEQ, d, zero);
-                    let undefined = self.s.m.cmp(c, pred::UNO, *t, *t);
-                    let both = self.s.m.bin(c, Bin::And, on, undefined);
-                    *t = self.s.m.select(c, both, open, *t);
+                    let mut nan = l.s.m.bool(false);
+                    let (mut near, mut far) = (zero, inf);
+                    for a in 0..3 {
+                        let dlo = l.s.m.bin(blk, Bin::Sub, b[a], ray.origin[a]);
+                        let dhi = l.s.m.bin(blk, Bin::Sub, b[3 + a], ray.origin[a]);
+                        let tlo = l.s.m.bin(blk, Bin::Mul, dlo, ray.inv[a]);
+                        let thi = l.s.m.bin(blk, Bin::Mul, dhi, ray.inv[a]);
+                        let mut n = l.s.m.select(blk, inv_pos[a], tlo, thi);
+                        let mut x = l.s.m.select(blk, inv_pos[a], thi, tlo);
+                        // A ray in the plane (0 * inf) is not bounded by it.
+                        for (t, d, open) in [(&mut n, [dlo, dhi], ninf), (&mut x, [dhi, dlo], inf)] {
+                            let d = l.s.m.select(blk, inv_pos[a], d[0], d[1]);
+                            let on = l.s.m.cmp(blk, pred::OEQ, d, zero);
+                            let undefined = l.s.m.cmp(blk, pred::UNO, *t, *t);
+                            let both = l.s.m.bin(blk, Bin::And, on, undefined);
+                            *t = l.s.m.select(blk, both, open, *t);
+                        }
+                        for t in [n, x] {
+                            let undefined = l.s.m.cmp(blk, pred::UNO, t, t);
+                            nan = l.s.m.bin(blk, Bin::Or, nan, undefined);
+                        }
+                        let more = l.s.m.cmp(blk, pred::OGT, n, near);
+                        near = l.s.m.select(blk, more, n, near);
+                        let less = l.s.m.cmp(blk, pred::OLT, x, far);
+                        far = l.s.m.select(blk, less, x, far);
+                    }
+                    // A NaN extent bounds nothing.
+                    let less = l.s.m.cmp(blk, pred::OLT, ray.extent, far);
+                    far = l.s.m.select(blk, less, ray.extent, far);
+                    let within = l.s.m.cmp(blk, pred::OLE, near, far);
+                    let t = l.s.m.bool(true);
+                    let not_nan = l.s.m.bin(blk, Bin::Xor, nan, t);
+                    let hit = l.s.m.bin(blk, Bin::And, within, not_nan);
+                    ch[i] = l.s.m.select(blk, hit, w[i], none);
+                    ky[i] = near;
                 }
-                for t in [n, x] {
-                    let undefined = self.s.m.cmp(c, pred::UNO, t, t);
-                    nan = self.s.m.bin(c, Bin::Or, nan, undefined);
-                }
-                let more = self.s.m.cmp(c, pred::OGT, n, near);
-                near = self.s.m.select(c, more, n, near);
-                let less = self.s.m.cmp(c, pred::OLT, x, far);
-                far = self.s.m.select(c, less, x, far);
             }
-            // A NaN extent bounds nothing.
-            let less = self.s.m.cmp(c, pred::OLT, ray.extent, far);
-            far = self.s.m.select(c, less, ray.extent, far);
-            let within = self.s.m.cmp(c, pred::OLE, near, far);
-            let t = self.s.m.bool(true);
-            let not_nan = self.s.m.bin(c, Bin::Xor, nan, t);
-            let hit = self.s.m.bin(c, Bin::And, within, not_nan);
-            child[i] = self.s.m.select(c, hit, w[i], none);
-            key[i] = near;
-        }
-        }
-        let c = self.cur;
-        // GPURT's network: a valid child moves before a farther or invalid one.
+            l.s.m.terminate(blk, super::Term::Br(merge));
+            (ch, ky, blk)
+        };
+        // box32 loads tail dwords 16..28 directly here (skipping 12 tail phis).
+        self.mem_cache.push_guard();
+        self.cur = b32;
+        let tail = match self.node_dwords(nodes, 16, 12, head) {
+            Ok((t, _)) => t,
+            Err(why) => {
+                let _ = self.mem_cache.pop_guard();
+                return Err(why);
+            }
+        };
+        let w32: Vec<V> = w_head.iter().copied().chain(tail).collect();
+        let (c32, k32, b32_end) = eval_branch(self, &w32, false);
+        let saved_miss = self.mem_cache.pop_guard();
+        let b32_miss = self.mem_cache.cur_miss();
+
+        self.mem_cache.set_cur_miss(saved_miss);
+        self.cur = b16;
+        let (c16, k16, b16_end) = eval_branch(self, w_head, true);
+
+        self.cur = merge;
+        self.mem_cache.set_cur_miss(b32_miss);
+        self.mem_cache_join_guard(b16_end, b32_end, merge, saved_miss);
+        let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+        let mut ch: [V; 4] = std::array::from_fn(|i| {
+            let p = self.s.m.phi(merge, i32t);
+            self.s.m.set_phi(p, vec![(c16[i], b16_end), (c32[i], b32_end)]);
+            p
+        });
+        let mut ky: [V; 4] = std::array::from_fn(|i| {
+            let p = self.s.m.phi(merge, f32t);
+            self.s.m.set_phi(p, vec![(k16[i], b16_end), (k32[i], b32_end)]);
+            p
+        });
+        // GPURT's network emitted once after merging box16/box32:
+        // a valid child moves before a farther or invalid one.
         for (a, b) in [(0, 2), (1, 3), (0, 1), (2, 3), (1, 2)] {
-            let valid_b = self.s.m.cmp(c, pred::NE, child[b], none);
-            let closer = self.s.m.cmp(c, pred::OLT, key[b], key[a]);
-            let move_b = self.s.m.bin(c, Bin::And, valid_b, closer);
-            let invalid_a = self.s.m.cmp(c, pred::EQ, child[a], none);
-            let swap = self.s.m.bin(c, Bin::Or, move_b, invalid_a);
-            let (ca, cb) = (child[a], child[b]);
-            child[a] = self.s.m.select(c, swap, cb, ca);
-            child[b] = self.s.m.select(c, swap, ca, cb);
-            let (ka, kb) = (key[a], key[b]);
-            key[a] = self.s.m.select(c, swap, kb, ka);
-            key[b] = self.s.m.select(c, swap, ka, kb);
+            let valid_b = self.s.m.cmp(merge, pred::NE, ch[b], none);
+            let closer = self.s.m.cmp(merge, pred::OLT, ky[b], ky[a]);
+            let move_b = self.s.m.bin(merge, Bin::And, valid_b, closer);
+            let invalid_a = self.s.m.cmp(merge, pred::EQ, ch[a], none);
+            let swap = self.s.m.bin(merge, Bin::Or, move_b, invalid_a);
+            let (ca, cb) = (ch[a], ch[b]);
+            ch[a] = self.s.m.select(merge, swap, cb, ca);
+            ch[b] = self.s.m.select(merge, swap, ca, cb);
+            let (ka, kb) = (ky[a], ky[b]);
+            ky[a] = self.s.m.select(merge, swap, kb, ka);
+            ky[b] = self.s.m.select(merge, swap, ka, kb);
         }
-        child
+        Ok(ch)
     }
 
     /// The triangle result of a triangle node (`w`: its 16 dwords).

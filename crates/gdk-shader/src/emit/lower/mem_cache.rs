@@ -150,6 +150,16 @@ impl MemCache {
         self.guard_frames.len()
     }
 
+    #[inline]
+    pub(super) fn cur_miss(&self) -> Option<V> {
+        self.cur_miss
+    }
+
+    #[inline]
+    pub(super) fn set_cur_miss(&mut self, miss: Option<V>) {
+        self.cur_miss = miss;
+    }
+
     /// Whether IR block `a` dominates IR block `b`.
     fn dominates(&self, a: usize, mut b: usize) -> bool {
         if a == b {

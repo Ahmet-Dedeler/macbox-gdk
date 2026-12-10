@@ -1906,10 +1906,10 @@ fn the_null_pair_is_read_once_in_the_entry_block() {
 
 /// A box32 node's last 48 bytes are read through its first 64 bytes'
 /// page-table lookup, and looked up again only in lanes whose node starts
-/// in the last 64 bytes of a page (`raw_load_past`): the head's lookup and
-/// the null pair's view in the entry block, then the head's 16 dwords and
-/// the tail's 12 through that lookup, and the second lookup in a block of
-/// its own.
+/// in the last 64 bytes of a page (`raw_load_past`): the null pair's view in
+/// the entry block, the head's lookup guarded under `ty < 6`, then the head's
+/// 16 dwords and the tail's 12 through that lookup, and the second lookup in
+/// a block of its own.
 #[test]
 fn a_box32_nodes_tail_reuses_its_heads_lookup() {
     // The descriptor in s[12:15], based at the pointer.
@@ -1934,10 +1934,12 @@ fn a_box32_nodes_tail_reuses_its_heads_lookup() {
     let at = |b: usize| loads.iter().filter(|&&x| x == b).count();
     assert_eq!(table.len(), 1 + 2 + 2, "{table:?}");
     assert_eq!(loads.len(), 1 + (2 + 4) + 3 + (2 + 3), "{loads:?}");
-    assert_eq!(table[..3], [0; 3], "{table:?}");
+    assert_eq!(table[0], 0, "{table:?}");
+    let head_blk = table[1];
+    assert!(head_blk > 0 && table[2] == head_blk && at(head_blk) == 2, "{loads:?} {table:?}");
     let again = table[3];
-    assert!(table[4] == again && at(again) == 2, "{loads:?} {table:?}");
-    let through_head = loads.iter().filter(|&&b| b != 0 && b < again);
+    assert!(again > head_blk && table[4] == again && at(again) == 2, "{loads:?} {table:?}");
+    let through_head = loads.iter().filter(|&&b| b > head_blk && b < again);
     assert_eq!(through_head.count(), 4 + 3, "{loads:?} {table:?}");
 }
 
