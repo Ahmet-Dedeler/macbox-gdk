@@ -2624,26 +2624,33 @@ fn wait_for_gpu() {
 pub(crate) fn wait_for_serial(token: u64) {
     let Some(serial) = super::queue::serial_for_token(token) else { return };
     let Some(m) = super::metal() else { return };
-    if m.completed() >= serial {
+    let mut last_done = m.completed();
+    if last_done >= serial {
         super::queue::advance_finished_tokens();
         return;
     }
     let (started, errors) = (std::time::Instant::now(), m.errors());
-    while m.completed() < serial {
-        if m.errors() > 0 {
-            // Once Metal enters an error state, encodeSignalEvent does not fire
-            // on ignored command buffers even though completion handlers still
-            // advance `m.completed`. Avoid stalling 2 s per unmap.
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            if m.errors() != errors || started.elapsed() > std::time::Duration::from_millis(200) {
-                break;
-            }
-            continue;
-        }
-        if m.wait(serial, std::time::Duration::from_secs(2)) >= serial {
+    let mut last_progress = started;
+    while last_done < serial {
+        // After an earlier recovered GPU error (`errors > 0`), keep waiting on
+        // the shared event while `completed()` is still advancing; only break
+        // early if a new error fires or the queue makes no progress for 200 ms.
+        let step = if errors > 0 {
+            std::time::Duration::from_millis(50)
+        } else {
+            std::time::Duration::from_secs(2)
+        };
+        let now_done = m.wait(serial, step);
+        if now_done >= serial {
             break;
         }
         if m.errors() != errors {
+            break;
+        }
+        if now_done > last_done {
+            last_done = now_done;
+            last_progress = std::time::Instant::now();
+        } else if errors > 0 && last_progress.elapsed() > std::time::Duration::from_millis(200) {
             break;
         }
     }

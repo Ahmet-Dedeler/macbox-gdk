@@ -3435,6 +3435,7 @@ static NTSTATUS make_buffer_view(void *p)
             t = [b newTextureWithDescriptor:d offset:a->offset bytesPerRow:a->width * a->bytes_per_texel];
         }
         if (!t) return 0;
+        if (eager_residency_commit_on()) commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
         a->resource_id = t.gpuResourceID._impl;
         a->handle = hand_out(t);
         a->ok = 1;
@@ -3492,6 +3493,7 @@ static NTSTATUS make_buffer(void *p)
                     }
                     k++;
                 }
+                int new_buf_heap = 0;
                 if (!b) {
                     prune_heap_pool_locked(buf_heaps, 1, &res_bh_cnt, &res_bh_bytes);
                     MTLHeapDescriptor *hd = [MTLHeapDescriptor new];
@@ -3503,6 +3505,7 @@ static NTSTATUS make_buffer(void *p)
                     id<MTLHeap> h = [device newHeapWithDescriptor:hd];
                     if (h) {
                         make_resident(h);
+                        new_buf_heap = 1;
                         atomic_fetch_add(&res_bh_cnt, 1);
                         atomic_fetch_add(&res_bh_bytes, (u64)h.allocatedSize);
                         [buf_heaps addObject:h];
@@ -3514,6 +3517,7 @@ static NTSTATUS make_buffer(void *p)
                     }
                 }
                 os_unfair_lock_unlock(&buf_heap_lock);
+                if (new_buf_heap) commit_residency_main_now();
             }
         }
         if (pooled) {
@@ -3526,6 +3530,7 @@ static NTSTATUS make_buffer(void *p)
             b = [device newBufferWithLength:a->len options:opts];
             if (!b) return 0;
             make_resident(b);
+            commit_residency_main_now();
             atomic_fetch_add(&res_sbuf_cnt, 1);
             atomic_fetch_add(&res_sbuf_bytes, (u64)b.allocatedSize);
         }
@@ -4346,6 +4351,7 @@ static NTSTATUS set_residency(void *p)
     if (!b) return 0;
     if (a->resident) {
         make_resident_wrap(b);
+        commit_residency_recent_now();
     } else {
         unmake_resident_wrap(b);
         os_unfair_lock_lock(&residency_lock);
