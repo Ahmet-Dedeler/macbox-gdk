@@ -3196,7 +3196,8 @@ static NTSTATUS make_buffer_view(void *p)
 // Shared buffer heap pool for PhysicalHeap sections <= 32 MiB (64 KiB aligned),
 // keeping the residency set small even when the title allocates many small
 // physical-page sections.
-static const NSUInteger BUF_HEAP_BYTES = 8ull << 20;
+static const NSUInteger BUF_HEAP_BYTES_TIGHT = 8ull << 20;
+static const NSUInteger BUF_HEAP_BYTES_DEFAULT = 64ull << 20;
 static const NSUInteger BUF_HEAP_MAX_ALLOC = 32ull << 20;
 
 // 16: allocates a shared, untracked Metal buffer of `len` bytes (zeroed unless
@@ -3211,11 +3212,13 @@ static NTSTATUS make_buffer(void *p)
         MTLResourceOptions opts = MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked;
         id<MTLBuffer> b = nil;
         int pooled = 0;
-        // Suballocate 64 KiB-multiple sections up to 32 MiB from 256 MiB shared
-        // heaps; verify 16 KiB page alignment required by mach_vm_remap.
+        // Suballocate 64 KiB-multiple sections up to 32 MiB from shared heaps
+        // (64 MiB default, 8 MiB under tight_heaps); verify 16 KiB page
+        // alignment required by mach_vm_remap.
+        const NSUInteger buf_heap_bytes = tight_heaps() ? BUF_HEAP_BYTES_TIGHT : BUF_HEAP_BYTES_DEFAULT;
         if (a->len <= BUF_HEAP_MAX_ALLOC && (a->len & 0xffffull) == 0) {
             MTLSizeAndAlign sa = [device heapBufferSizeAndAlignWithLength:a->len options:opts];
-            if (sa.size > 0 && sa.size <= BUF_HEAP_BYTES) {
+            if (sa.size > 0 && sa.size <= buf_heap_bytes) {
                 os_unfair_lock_lock(&buf_heap_lock);
                 if (!buf_heaps) buf_heaps = [NSMutableArray new];
                 for (NSUInteger k = 0; k < buf_heaps.count; ) {
@@ -3247,7 +3250,7 @@ static NTSTATUS make_buffer(void *p)
                     hd.storageMode = MTLStorageModeShared;
                     hd.cpuCacheMode = MTLCPUCacheModeDefaultCache;
                     hd.hazardTrackingMode = MTLHazardTrackingModeUntracked;
-                    hd.size = BUF_HEAP_BYTES;
+                    hd.size = buf_heap_bytes;
                     id<MTLHeap> h = [device newHeapWithDescriptor:hd];
                     if (h) {
                         make_resident(h);

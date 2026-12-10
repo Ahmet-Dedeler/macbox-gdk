@@ -410,8 +410,20 @@ static int archive_rescue_on_queue(int kind, NSString *tmp, int *transient)
     id<MTLBinaryArchive> rebuilt = archive_rebuilt(kind, good);
     NSError *err = nil;
     if (!rebuilt || ![rebuilt serializeToURL:tmp_url error:&err]) {
+        // If the existing on-disk shard itself was poisoned, retry with a fresh
+        // archive containing only the verified new pipelines so they are not lost.
         unlink(tmp.UTF8String);
-        return 0;
+        MTLBinaryArchiveDescriptor *bd = [MTLBinaryArchiveDescriptor new];
+        err = nil;
+        rebuilt = [device newBinaryArchiveWithDescriptor:bd error:&err];
+        if (rebuilt) {
+            for (archive_add_block add in good) add(rebuilt, write_archive_path[kind]);
+        }
+        err = nil;
+        if (!rebuilt || ![rebuilt serializeToURL:tmp_url error:&err]) {
+            unlink(tmp.UTF8String);
+            return 0;
+        }
     }
     if (rename(tmp.UTF8String, write_archive_path[kind].UTF8String) != 0) {
         archive_warn(&archive_rename_failures, "rename", write_archive_path[kind], strerror(errno));
@@ -4922,11 +4934,12 @@ static NTSTATUS make_graphics(void *p)
                     pipeline = compile_with_retry("render", &error, ^id(NSError **e) {
                         return [device newRenderPipelineStateWithDescriptor:d error:e];
                     });
-                    // Depth-only / zero-color render pipelines (fragment == nil or no color
-                    // targets) trigger Apple gpuarchiver serialization failures ("expecting
-                    // 'fragment' stage") and poison the shard; they compile fast on demand.
+                    // Depth-only / zero-color / write-masked-out render pipelines (fragment == nil,
+                    // no color targets, or all color write masks 0) trigger Apple gpuarchiver
+                    // serialization failures ("expecting 'fragment' stage") and poison the shard;
+                    // they compile fast on demand.
                     int has_color = 0;
-                    for (int ci = 0; ci < 8; ci++) if (a->colors[ci]) has_color = 1;
+                    for (int ci = 0; ci < 8; ci++) if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) has_color = 1;
                     if (pipeline && fragment && has_color) {
                         enqueue_archive_add(ARCHIVE_KIND_RENDER, ^(id<MTLBinaryArchive> wa, NSString *wp) {
                             NSError *e = nil;
@@ -4963,7 +4976,7 @@ static NTSTATUS make_graphics(void *p)
                         return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
                     });
                     int has_color = 0;
-                    for (int ci = 0; ci < 8; ci++) if (a->colors[ci]) has_color = 1;
+                    for (int ci = 0; ci < 8; ci++) if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) has_color = 1;
                     if (pipeline && fragment && has_color) {
                         enqueue_archive_add(ARCHIVE_KIND_MESH, ^(id<MTLBinaryArchive> wa, NSString *wp) {
                             NSError *e = nil;
@@ -5001,7 +5014,7 @@ static NTSTATUS make_graphics(void *p)
                         return [device newRenderPipelineStateWithMeshDescriptor:d options:MTLPipelineOptionNone reflection:nil error:e];
                     });
                     int has_color = 0;
-                    for (int ci = 0; ci < 8; ci++) if (a->colors[ci]) has_color = 1;
+                    for (int ci = 0; ci < 8; ci++) if (a->colors[ci] && ((a->blend[ci] >> 27) & 15)) has_color = 1;
                     if (pipeline && fragment && has_color) {
                         enqueue_archive_add(ARCHIVE_KIND_GEOM, ^(id<MTLBinaryArchive> wa, NSString *wp) {
                             NSError *e = nil;

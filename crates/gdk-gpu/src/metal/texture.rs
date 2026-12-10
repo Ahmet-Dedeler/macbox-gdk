@@ -1210,7 +1210,7 @@ pub(crate) fn refresh_untried(frame: u64, stream: &mut Stream) -> Vec<Staging> {
         return Vec::new();
     }
     if work.len() >= 2 {
-        let workers = work.len().min(rayon::current_num_threads().clamp(2, 8));
+        let workers = work.len().min(rayon::current_num_threads().clamp(2, 12));
         let mut buckets: Vec<Vec<&DirtyWork>> = (0..workers).map(|_| Vec::new()).collect();
         for (i, dw) in work.iter().enumerate() {
             buckets[i % workers].push(dw);
@@ -1454,7 +1454,7 @@ pub(crate) fn refresh_viewed(frame: u64, stream: &mut Stream) -> Vec<Staging> {
     let out = if work.is_empty() {
         Vec::new()
     } else if work.len() >= 2 {
-        let workers = work.len().min(rayon::current_num_threads().clamp(2, 8));
+        let workers = work.len().min(rayon::current_num_threads().clamp(2, 12));
         // LPT greedy bin-packing by estimated dirty bytes so large new streams
         // and multi-page updates balance evenly across workers (instead of
         // letting large false-dirty textures skew bucket loads).
@@ -2036,15 +2036,26 @@ pub(crate) fn note_target(t: &MetalTexture) {
 }
 
 /// Standard pooled staging chunk size (2 MiB) and maximum chunks retained
-/// in the free pool (16 MiB across parallel detile workers). Chunks are
-/// suballocated from Metal's shared `buf_heaps` (`make_buffer`), avoiding
-/// per-upload `VirtualAlloc` / `newBufferWithBytesNoCopy` / residency-set churn.
+/// in the free pool across parallel detile workers. Chunks are suballocated
+/// from Metal's shared `buf_heaps` (`make_buffer`), avoiding per-upload
+/// `VirtualAlloc` / `newBufferWithBytesNoCopy` / residency-set churn.
 const CHUNK_BYTES: usize = 2 << 20;
-const MAX_POOLED_CHUNKS: usize = 8;
+const MAX_POOLED_CHUNKS: usize = 16;
+const MAX_POOLED_CHUNKS_TIGHT: usize = 8;
+/// Large pooled staging chunk size (16 MiB) for oversized texture uploads
+/// (`2 MiB < bytes <= 16 MiB`) on non-tight-heap hosts so they reuse pooled
+/// buffers instead of allocating and releasing a fresh Metal buffer per upload.
+const LARGE_CHUNK_BYTES: usize = 16 << 20;
+const MAX_POOLED_LARGE: usize = 4;
 /// [`stage`]'s chunks: late entries take a few KiB a submission, and a
 /// large chunk each emptied the pool into new shared heaps.
 const SMALL_CHUNK_BYTES: usize = 64 << 10;
 const MAX_POOLED_SMALL: usize = 64;
+
+fn tight_staging_pools() -> bool {
+    static TIGHT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *TIGHT.get_or_init(|| crate::switch::on("MACBOX_TIGHT_HEAPS"))
+}
 
 struct RawChunk {
     at: *mut u8,
@@ -2061,12 +2072,17 @@ unsafe impl Send for RawChunk {}
 unsafe impl Sync for RawChunk {}
 
 static FREE_CHUNKS: Mutex<Vec<RawChunk>> = Mutex::new(Vec::new());
+static FREE_LARGE: Mutex<Vec<RawChunk>> = Mutex::new(Vec::new());
 static FREE_SMALL: Mutex<Vec<RawChunk>> = Mutex::new(Vec::new());
 
 /// The free pool chunks of `len` bytes return to, and its size limit.
 fn pool(len: usize) -> Option<(&'static Mutex<Vec<RawChunk>>, usize)> {
     match len {
-        CHUNK_BYTES => Some((&FREE_CHUNKS, MAX_POOLED_CHUNKS)),
+        CHUNK_BYTES => {
+            let cap = if tight_staging_pools() { MAX_POOLED_CHUNKS_TIGHT } else { MAX_POOLED_CHUNKS };
+            Some((&FREE_CHUNKS, cap))
+        }
+        LARGE_CHUNK_BYTES if !tight_staging_pools() => Some((&FREE_LARGE, MAX_POOLED_LARGE)),
         SMALL_CHUNK_BYTES => Some((&FREE_SMALL, MAX_POOLED_SMALL)),
         _ => None,
     }
@@ -2078,7 +2094,14 @@ struct StagingChunk {
 
 impl StagingChunk {
     fn acquire(min_bytes: usize) -> Option<Self> {
-        Self::sized(if min_bytes <= CHUNK_BYTES { CHUNK_BYTES } else { min_bytes.next_multiple_of(1 << 16) })
+        let size = if min_bytes <= CHUNK_BYTES {
+            CHUNK_BYTES
+        } else if min_bytes <= LARGE_CHUNK_BYTES && !tight_staging_pools() {
+            LARGE_CHUNK_BYTES
+        } else {
+            min_bytes.next_multiple_of(1 << 16)
+        };
+        Self::sized(size)
     }
 
     fn sized(size: usize) -> Option<Self> {

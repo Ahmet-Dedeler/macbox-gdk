@@ -460,6 +460,10 @@ struct ComputeWave {
     pending_barrier_flags: u64,
     /// Concrete Metal handles for deferred resource-scoped barriers (`(handle, Option<(va, len)>)`).
     pending_barrier_res: Vec<(Handle, Option<(u64, u64)>)>,
+    /// Metal GPU address ranges `(start, end)` corresponding to buffer resources
+    /// in `pending_barrier_res`, used for GPU-to-GPU overlap checks in `prepare_compute_dispatch`.
+    pending_barrier_gpu: Vec<(u64, u64)>,
+    pending_barrier_gpu_incomplete: bool,
     /// True once any global or >8-resource barrier merged into `pending_barrier_scope`.
     pending_barrier_global: bool,
     /// Explicit barrier domains already crossed inside this wave (carried
@@ -507,17 +511,21 @@ impl ComputeWave {
         self.pending_barrier_scope = 0;
         self.pending_barrier_flags = 0;
         self.pending_barrier_res.clear();
+        self.pending_barrier_gpu.clear();
+        self.pending_barrier_gpu_incomplete = false;
         self.pending_barrier_global = false;
         self.deferred_barrier_seen = 0;
     }
 
-    fn merge_barrier_res(&mut self, res: &[(Handle, Option<(u64, u64)>)]) {
+    fn merge_barrier_res(&mut self, res: &[(Handle, Option<(u64, u64)>)], gpu_ranges: &[(u64, u64)]) {
         if self.pending_barrier_global {
             return;
         }
         if res.is_empty() || res.len() > 8 {
             self.pending_barrier_global = true;
             self.pending_barrier_res.clear();
+            self.pending_barrier_gpu.clear();
+            self.pending_barrier_gpu_incomplete = true;
             return;
         }
         for &item in res {
@@ -525,9 +533,20 @@ impl ComputeWave {
                 if self.pending_barrier_res.len() >= 8 {
                     self.pending_barrier_global = true;
                     self.pending_barrier_res.clear();
+                    self.pending_barrier_gpu.clear();
+                    self.pending_barrier_gpu_incomplete = true;
                     return;
                 }
                 self.pending_barrier_res.push(item);
+            }
+        }
+        for &range in gpu_ranges {
+            if !self.pending_barrier_gpu.contains(&range) {
+                if self.pending_barrier_gpu.len() >= 16 {
+                    self.pending_barrier_gpu_incomplete = true;
+                } else {
+                    self.pending_barrier_gpu.push(range);
+                }
             }
         }
     }
@@ -554,6 +573,8 @@ impl ComputeWave {
         if self.pending_barrier_scope == 0 {
             self.pending_barrier_flags = 0;
             self.pending_barrier_res.clear();
+            self.pending_barrier_gpu.clear();
+            self.pending_barrier_gpu_incomplete = false;
             self.pending_barrier_global = false;
         }
     }
@@ -1443,14 +1464,12 @@ impl Recording {
             } else if emit_scope == 1
                 && !self.wave.scratch.unk_buf_r
                 && !self.wave.scratch.unk_buf_w
+                && !self.wave.pending_barrier_gpu_incomplete
+                && !self.wave.pending_barrier_gpu.is_empty()
                 && self.wave.pending_barrier_res.iter().all(|&(_, r)| r.is_some())
             {
-                let touches = self.wave.pending_barrier_res.iter().any(|&(_, range)| {
-                    let (va, len) = range.unwrap();
-                    let end = va.saturating_add(len);
-                    self.wave.scratch.buf_reads.iter().any(|&(s, e)| va < e && s < end)
-                        || self.wave.scratch.buf_writes.iter().any(|&(s, e)| va < e && s < end)
-                });
+                let touches = ranges_overlap(&self.wave.pending_barrier_gpu, &self.wave.scratch.buf_reads)
+                    || ranges_overlap(&self.wave.pending_barrier_gpu, &self.wave.scratch.buf_writes);
                 if !touches {
                     emit_scope = 0;
                     deferred_res_skip = true;
@@ -1467,6 +1486,8 @@ impl Recording {
             }
             if !self.wave.pending_barrier_global && !self.wave.pending_barrier_res.is_empty() {
                 let res = std::mem::take(&mut self.wave.pending_barrier_res);
+                self.wave.pending_barrier_gpu.clear();
+                self.wave.pending_barrier_gpu_incomplete = false;
                 self.emit_barrier_with_res(flags, &res);
                 // Remove synchronized handles from the active wave so later
                 // dispatches do not repeatedly re-barrier the same writes.
@@ -3222,6 +3243,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 flags |= crate::metal::Stream::BARRIER_RENDER_FRAG_ONLY_BIT;
             }
             let mut res_handles: Vec<(Handle, Option<(u64, u64)>)> = Vec::new();
+            let mut res_gpu_ranges: Vec<(u64, u64)> = Vec::new();
             if !global_barrier && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
                 let mut ok = true;
                 let mut push_handle = |h: Handle, fix: Option<(u64, u64)>| -> bool {
@@ -3270,6 +3292,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                         if let Some(pl) = r.translate_cached(va, len)
                             && pl.left as u64 >= len
                         {
+                            res_gpu_ranges.push((pl.gpu, pl.gpu.saturating_add(len)));
                             if !push_handle(pl.handle, Some((va, len))) {
                                 ok = false;
                                 break;
@@ -3285,6 +3308,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 }
                 if !ok {
                     res_handles.clear();
+                    res_gpu_ranges.clear();
                 }
             }
             if r.wave_plan && r.wave.active && !hard_global && syncs.is_empty() && r.pass.is_none() {
@@ -3306,7 +3330,7 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                             crate::metal::Stream::merge_render_barrier_flags(r.wave.pending_barrier_flags, rflags);
                     }
                     r.wave.pending_barrier_scope |= scope;
-                    r.wave.merge_barrier_res(&res_handles);
+                    r.wave.merge_barrier_res(&res_handles, &res_gpu_ranges);
                 }
             } else {
                 r.flush_compute_wave();
@@ -3598,6 +3622,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                 flags |= crate::metal::Stream::BARRIER_RENDER_FRAG_ONLY_BIT;
             }
             let mut res_handles: Vec<(Handle, Option<(u64, u64)>)> = Vec::new();
+            let mut res_gpu_ranges: Vec<(u64, u64)> = Vec::new();
             if !global_barrier && !touched.is_empty() && touched.len() <= 8 && syncs.is_empty() {
                 let mut ok = true;
                 let mut push_handle = |h: Handle, fix: Option<(u64, u64)>| -> bool {
@@ -3646,6 +3671,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                         if let Some(pl) = r.translate_cached(va, len)
                             && pl.left as u64 >= len
                         {
+                            res_gpu_ranges.push((pl.gpu, pl.gpu.saturating_add(len)));
                             if !push_handle(pl.handle, Some((va, len))) {
                                 ok = false;
                                 break;
@@ -3661,6 +3687,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                 }
                 if !ok {
                     res_handles.clear();
+                    res_gpu_ranges.clear();
                 }
             }
             if r.wave_plan && r.wave.active && !global_barrier && syncs.is_empty() && r.pass.is_none() {
@@ -3676,7 +3703,7 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                             crate::metal::Stream::merge_render_barrier_flags(r.wave.pending_barrier_flags, rflags);
                     }
                     r.wave.pending_barrier_scope |= scope;
-                    r.wave.merge_barrier_res(&res_handles);
+                    r.wave.merge_barrier_res(&res_handles, &res_gpu_ranges);
                 }
             } else {
                 r.flush_compute_wave();
