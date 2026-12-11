@@ -397,6 +397,7 @@ static int fg_auto_lib(void)
     make_resident(fg_mask_cnt);
     make_resident(fg_ui_lit);
     make_resident(fg_ui_barbuf);
+    commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
     return 1;
 }
 
@@ -525,10 +526,11 @@ static void fg_cal_result(const float *v, NSUInteger mw, NSUInteger mh)
 }
 
 // Encodes one calibration frame: `cur` against `prev` warped by `mv`.
-static void fg_cal_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTexture> prev, id<MTLTexture> mv)
+// Returns 1 iff an encoder ran and called `[c updateFence:fence]`.
+static int fg_cal_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTexture> prev, id<MTLTexture> mv)
 {
-    if (!cur || !prev || !mv || !fg_auto_lib()) return;
-    if ((cur.usage & MTLTextureUsageShaderRead) == 0 || (prev.usage & MTLTextureUsageShaderRead) == 0) return;
+    if (!cur || !prev || !mv || !fg_auto_lib()) return 0;
+    if ((cur.usage & MTLTextureUsageShaderRead) == 0 || (prev.usage & MTLTextureUsageShaderRead) == 0) return 0;
     NSUInteger slot = (NSUInteger)(fg_cal_seq++ % FG_CAL_SLOTS);
     uint32_t base = (uint32_t)(slot * 8 * FG_CAL_GW * FG_CAL_GH);
     uint32_t args[8] = { FG_CAL_GW, FG_CAL_GH, (uint32_t)mv.width, (uint32_t)mv.height,
@@ -551,6 +553,7 @@ static void fg_cal_encode(id<MTLCommandBuffer> cb, id<MTLTexture> cur, id<MTLTex
         if (done.status == MTLCommandBufferStatusCompleted)
             fg_cal_result((const float *)buf.contents + base, mw, mh);
     }];
+    return 1;
 }
 
 // `MACBOX_FG_AUTO_UI=zero-motion`: `mv` with zero motion where `prev` and

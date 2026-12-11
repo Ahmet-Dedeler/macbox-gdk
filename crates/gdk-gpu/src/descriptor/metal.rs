@@ -2467,7 +2467,7 @@ pub(crate) fn update_rtas_slots(title_va: u64, header_gpu_va: u64) {
             .copied()
             == Some(title_va);
         if still_bound {
-            h.set(slot, entry, false, None);
+            h.set(slot, entry, true, None);
         }
     }
 }

@@ -712,6 +712,18 @@ impl ComputeWave {
         scope
     }
 
+    fn has_buf_war(&self, acc: &DispatchAccess) -> bool {
+        self.unk_buf_r
+            || acc.unk_buf_w
+            || ranges_overlap_w_r(&acc.buf_writes, &self.buf_reads)
+    }
+
+    fn has_tex_war(&self, acc: &DispatchAccess) -> bool {
+        self.unk_tex_r
+            || acc.unk_tex_w
+            || tex_overlap(&self.tex_reads, &acc.tex_writes)
+    }
+
     fn record(&mut self, acc: &DispatchAccess) {
         self.active = true;
         self.unk_buf_r |= acc.unk_buf_r;
@@ -1641,6 +1653,23 @@ impl Recording {
         let conflict = self.wave.conflicts_with(&self.wave.scratch);
         let want = self.wave.pending_barrier_scope | self.wave.deferred_barrier_seen;
         let mut emit_scope = want & conflict;
+        // Indirect compute arg buffers must always see a pending buffer barrier so
+        // the bridge's `direct_ind_c == 3` fence split fires even when an unrelated
+        // compute dispatch intervened after `K_CLEAR_UAV`/`K_COPY`/`K_FILL`.
+        if !indirect_bufs.is_empty() && (want & 1) != 0 && (emit_scope & 1) == 0 {
+            let touches_ind = self.wave.pending_buf_global
+                || self.wave.pending_buf_res.is_empty()
+                || self.wave.pending_buf_res.iter().any(|r| {
+                    let Some((_, gs, len)) = r.buf else {
+                        return true;
+                    };
+                    let ge = gs.saturating_add(len);
+                    indirect_bufs.iter().any(|&(s, e)| gs < e && s < ge)
+                });
+            if touches_ind {
+                emit_scope |= 1;
+            }
+        }
         let mut deferred_buf_skip = false;
         let mut deferred_tex_skip = false;
         // When a pending barrier names concrete handles in a domain, defer
@@ -1690,6 +1719,7 @@ impl Recording {
                     && !self.wave.buf_write_handles_overflow
                     && !self.wave.buf_write_handles.is_empty()
                     && self.wave.buf_write_handles.len() <= 8
+                    && !self.wave.has_buf_war(&self.wave.scratch)
                 {
                     let res = self.wave.buf_write_handles.clone();
                     buf_plan = Some((Some(res), true));
@@ -1706,6 +1736,7 @@ impl Recording {
                     && !self.wave.tex_writes.is_empty()
                     && self.wave.tex_writes.len() <= 8
                     && self.wave.tex_writes.iter().all(|&th| th != 0)
+                    && !self.wave.has_tex_war(&self.wave.scratch)
                 {
                     let mut res = Vec::with_capacity(self.wave.tex_writes.len());
                     for &th in &self.wave.tex_writes {
@@ -1800,7 +1831,7 @@ impl Recording {
         if self.wave.pending_barrier_scope == 0 {
             self.wave.pending_barrier_flags = 0;
         }
-        if was_active && (conflict == 0 || emit_scope != 0) {
+        if was_active && (conflict == 0 || (conflict & !emit_scope) == 0) {
             hflags |= crate::metal::Stream::DISPATCH_NO_IMP_BARRIER_BIT;
         }
         let acc = std::mem::take(&mut self.wave.scratch);
@@ -5238,6 +5269,9 @@ fn clear_unordered(this: This, cpu: u64, values: *const [u32; 4], float: bool, c
             _ => 1,
         };
         r.undiscard(dst_tex.handle);
+        if dst_tex.handle != t.handle {
+            r.undiscard(t.handle);
+        }
         let type_off = match int_kind {
             None => 0,
             Some(false) => 1,
@@ -5912,5 +5946,34 @@ mod tests {
         // Different color target or depth mip must reopen.
         assert!(!can_keep_open_pass_for_dsv_flags(&mk(0, 0, c0), &mk(1, 0, c1), false));
         assert!(!can_keep_open_pass_for_dsv_flags(&mk(0, 0, c0), &mk(1, 1, c0), false));
+    }
+
+    #[test]
+    fn compute_wave_war_detection_blocks_write_only_global_narrowing() {
+        let mut wave = ComputeWave::default();
+        let mut d1 = DispatchAccess::default();
+        d1.buf_reads.push((0x1000, 0x2000));
+        d1.buf_writes.push((0x3000, 0x4000, 10));
+        d1.buf_write_handles.push(BarrierRes { handle: 10, buf: Some((0x3000, 0x3000, 0x1000)) });
+        d1.tex_reads.push(101);
+        d1.tex_writes.push(202);
+        wave.record(&d1);
+
+        // Pure RAW on B (0x3000..0x4000) / tex 202: not a WAR hazard -> safe to narrow.
+        let mut d_raw = DispatchAccess::default();
+        d_raw.buf_reads.push((0x3000, 0x4000));
+        d_raw.tex_reads.push(202);
+        assert_eq!(wave.conflicts_with(&d_raw), 3);
+        assert!(!wave.has_buf_war(&d_raw));
+        assert!(!wave.has_tex_war(&d_raw));
+
+        // WAR on A (0x1000..0x2000) / tex 101: must detect WAR so global barrier
+        // does not narrow solely to d1's write handles (B / 202).
+        let mut d_war = DispatchAccess::default();
+        d_war.buf_writes.push((0x1000, 0x2000, 11));
+        d_war.tex_writes.push(101);
+        assert_eq!(wave.conflicts_with(&d_war), 3);
+        assert!(wave.has_buf_war(&d_war));
+        assert!(wave.has_tex_war(&d_war));
     }
 }

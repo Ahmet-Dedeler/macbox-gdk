@@ -44,6 +44,7 @@ static NTSTATUS submit(void *p)
         int cpd_has_sample = 0, bpd_has_sample = 0;
         int saved_rfence_armed = rfence_armed;
         int saved_render_barrier = render_barrier_pending;
+        u64 saved_rt_event_waited = atomic_load_explicit(&rt_event_waited, memory_order_relaxed);
         int cb_fence_armed = 0;
         rfence_armed = 0;
         render_barrier_pending = 0;
@@ -325,6 +326,7 @@ static NTSTATUS submit(void *p)
                 compute = [commands computeCommandEncoderWithDispatchType:(serial_compute == 1) ? MTLDispatchTypeSerial : MTLDispatchTypeConcurrent]; \
                 gprof_cur = -1; \
             } \
+            if (!compute) { ok = 0; goto stream_done; } \
             if (__builtin_expect(!fn_c_pipe || object_getClass(compute) != c_imp_cls, 0)) { \
                 c_imp_cls = object_getClass(compute); \
                 fn_c_pipe = (void (*)(id, SEL, id<MTLComputePipelineState>))[(id)compute methodForSelector:sel_c_pipe]; \
@@ -1225,6 +1227,7 @@ static NTSTATUS submit(void *p)
                         continue;
                     }
                     new_color_mask |= (1 << i);
+                    rpd_color_mask |= (1 << i);
                     has_color_att = 1;
                     __unsafe_unretained MTLRenderPassColorAttachmentDescriptor *d = pass.colorAttachments[i];
                     __unsafe_unretained id<MTLTexture> ct = OBJ(c[0]);
@@ -1252,6 +1255,7 @@ static NTSTATUS submit(void *p)
                 rpd_color_mask = new_color_mask;
                 const u64 *dp = o + 40, *st = o + 44;
                 if (dp[0]) {
+                    rpd_has_depth = 1;
                     __unsafe_unretained MTLRenderPassDepthAttachmentDescriptor *da = pass.depthAttachment;
                     da.texture = OBJ(dp[0]);
                     da.level = dp[1] & 0xffff;
@@ -1278,6 +1282,7 @@ static NTSTATUS submit(void *p)
                     rpd_has_depth = 0;
                 }
                 if (st[0]) {
+                    rpd_has_stencil = 1;
                     __unsafe_unretained MTLRenderPassStencilAttachmentDescriptor *sa = pass.stencilAttachment;
                     sa.texture = OBJ(st[0]);
                     sa.level = st[1] & 0xffff;
@@ -1318,6 +1323,10 @@ static NTSTATUS submit(void *p)
                 } else {
                     if (rpd_has_sample) {
                         pass.sampleBufferAttachments[0].sampleBuffer = nil;
+                        pass.sampleBufferAttachments[0].startOfVertexSampleIndex = MTLCounterDontSample;
+                        pass.sampleBufferAttachments[0].endOfVertexSampleIndex = MTLCounterDontSample;
+                        pass.sampleBufferAttachments[0].startOfFragmentSampleIndex = MTLCounterDontSample;
+                        pass.sampleBufferAttachments[0].endOfFragmentSampleIndex = MTLCounterDontSample;
                         rpd_has_sample = 0;
                     }
                     if (gprof_sb) atomic_fetch_add(&gprof_dropped, 1);
@@ -1438,12 +1447,15 @@ static NTSTATUS submit(void *p)
                                     }
                                 }
                             }
-                            if (same && clamped_at) {
+                            if (same && (clamped_at || rect_prepped < rect_expands)) {
                                 for (u64 i = peek + nl, k = indirect_seen; i < a->words;) {
                                     u64 h = w[i], l = (h >> 16) & 0xffff, sk = h & 0xffff;
                                     if (l == 0 || sk == K_END_PASS || sk == K_PASS) break;
+                                    if (sk == K_EXPAND_RECTS_INDIRECT && l >= 9) {
+                                        same = 0; miss = 4; break;
+                                    }
                                     if (sk == K_INDIRECT && l == 17) {
-                                        if (w[i + 1] != 2 && !clamped_at[k] && w[i + 5] && w[i + 2]) {
+                                        if (clamped_at && w[i + 1] != 2 && !clamped_at[k] && w[i + 5] && w[i + 2]) {
                                             same = 0; miss = 4; break;
                                         }
                                         k++;
@@ -2190,6 +2202,7 @@ static NTSTATUS submit(void *p)
                     &fg_preui_tex[pi], &fg_preui_w[pi], &fg_preui_h[pi], &fg_preui_fmt[pi], &fg_preui_usage[pi],
                     ptex.width, ptex.height, ptex.pixelFormat, MTLTextureUsageShaderRead, cb_retain);
                 if (!pdst) break;
+                END_BLIT
                 BLIT
                 GPROF_TAG(2);
                 [blit copyFromTexture:ptex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
@@ -2865,8 +2878,8 @@ static NTSTATUS submit(void *p)
             }
             case K_RESOLVE: {
                 if (len != 7) { ok = 0; break; }
-                if (!o[0] || !o[2]) break;
                 END_COMPUTE
+                if (!o[0] || !o[2]) break;
                 END_BLIT
                 END_RENDER
                 id<MTLTexture> src_t = OBJ(o[0]);
@@ -3048,6 +3061,7 @@ static NTSTATUS submit(void *p)
             if (!ok) break;
             at += len;
         }
+        stream_done:
         DBG_MARK(6, at, 0, 0);
         int fail_render = !ok && (render != nil), fail_compute = !ok && (compute != nil), fail_cb = !ok && (commands != nil);
         END_COMPUTE
@@ -3077,15 +3091,23 @@ static NTSTATUS submit(void *p)
                 } \
                 if (rpd_has_sample) { \
                     reusable_rpd.sampleBufferAttachments[0].sampleBuffer = nil; \
+                    reusable_rpd.sampleBufferAttachments[0].startOfVertexSampleIndex = MTLCounterDontSample; \
+                    reusable_rpd.sampleBufferAttachments[0].endOfVertexSampleIndex = MTLCounterDontSample; \
+                    reusable_rpd.sampleBufferAttachments[0].startOfFragmentSampleIndex = MTLCounterDontSample; \
+                    reusable_rpd.sampleBufferAttachments[0].endOfFragmentSampleIndex = MTLCounterDontSample; \
                     rpd_has_sample = 0; \
                 } \
             } \
             if (cpd_has_sample && reusable_cpd) { \
                 reusable_cpd.sampleBufferAttachments[0].sampleBuffer = nil; \
+                reusable_cpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = MTLCounterDontSample; \
+                reusable_cpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = MTLCounterDontSample; \
                 cpd_has_sample = 0; \
             } \
             if (bpd_has_sample && reusable_bpd) { \
                 reusable_bpd.sampleBufferAttachments[0].sampleBuffer = nil; \
+                reusable_bpd.sampleBufferAttachments[0].startOfEncoderSampleIndex = MTLCounterDontSample; \
+                reusable_bpd.sampleBufferAttachments[0].endOfEncoderSampleIndex = MTLCounterDontSample; \
                 bpd_has_sample = 0; \
             } \
         } while (0)
@@ -3217,11 +3239,8 @@ static NTSTATUS submit(void *p)
         last_commit_at = committed;
         if (use_compute) {
             [commands encodeSignalEvent:compute_event value:serial];
-            last_compute_serial = serial;
         } else {
             [commands encodeSignalEvent:event value:serial];
-            last_direct_serial = serial;
-            if (a->flags & 2) last_upload_serial = serial;
         }
         u64 qseq = (!use_compute && queue_order_event) ? ++queue_order_seq : 0;
         if (qseq > 0) [commands encodeSignalEvent:queue_order_event value:qseq];
@@ -3349,6 +3368,13 @@ static NTSTATUS submit(void *p)
         DBG_MARK(9, at, 0, 0);
         u64 sub_pre_commit_ns = sub_enter_ns ? now_ns() : 0;
         [commands commit];
+        sub_cb_committed = 1;
+        if (use_compute) {
+            last_compute_serial = serial;
+        } else {
+            last_direct_serial = serial;
+            if (a->flags & 2) last_upload_serial = serial;
+        }
         if (sub_enter_ns) {
             u64 sub_done_ns = now_ns();
             u64 sub_tot = sub_done_ns - sub_enter_ns;
@@ -3377,10 +3403,13 @@ static NTSTATUS submit(void *p)
             @try { if (blit) [blit endEncoding]; } @catch (id _e) {}
             @try { if (render) [render endEncoding]; } @catch (id _e) {}
             compute = nil; blit = nil; render = nil;
+            rpd_color_mask = 0xff; rpd_has_depth = 1; rpd_has_stencil = 1;
+            rpd_has_sample = 1; cpd_has_sample = 1; bpd_has_sample = 1;
             @try { CLEAR_REUSABLE_PASS_DESCS(); } @catch (id _e) {}
             if (!sub_cb_committed) {
                 rfence_armed = saved_rfence_armed;
                 render_barrier_pending = saved_render_barrier;
+                atomic_store_explicit(&rt_event_waited, saved_rt_event_waited, memory_order_release);
                 for (int di = 0; di < detile_used_n; di++) detile_ring_serial[detile_used_slots[di]] = 0;
                 for (int ji = 0; ji < detile_jobs_used_n; ji++) detile_jobs_serial[detile_jobs_used_slots[ji]] = 0;
             }
@@ -4526,6 +4555,14 @@ static NTSTATUS rt_build(void *p)
             if (any_new) commit_residency_rt();
             id<MTLBuffer> scratch = ensure_rt_scratch(0, max_scratch);
             if (!scratch) {
+                for (u64 i = 0; i < a->count; i++) {
+                    if (jobs[i].ok && !(jobs[i].flags & 4) && jobs[i].handle) {
+                        id<MTLAccelerationStructure> old_as = (id<MTLAccelerationStructure>)CFBridgingRelease((void *)(uintptr_t)jobs[i].handle);
+                        unmake_resident(old_as);
+                        jobs[i].handle = 0;
+                    }
+                    jobs[i].ok = 0;
+                }
                 free(refits);
                 return 0;
             }
@@ -4645,7 +4682,14 @@ static NTSTATUS rt_build(void *p)
             u64 n_contrib = (a->contrib_ptr && a->count > 0) ? a->count : 0;
             u64 hdr_size = 64 + ((n_contrib * 4 + 15) & ~15ULL);
             id<MTLBuffer> hdr = [device newBufferWithLength:(NSUInteger)hdr_size options:MTLResourceStorageModeShared | MTLResourceHazardTrackingModeUntracked];
-            if (!hdr) return 0;
+            if (!hdr) {
+                if (a->handle) {
+                    id<MTLAccelerationStructure> old_as = (id<MTLAccelerationStructure>)CFBridgingRelease((void *)(uintptr_t)a->handle);
+                    unmake_resident(old_as);
+                    a->handle = 0;
+                }
+                return 0;
+            }
             memset(hdr.contents, 0, (size_t)hdr_size);
             u64 *words = (u64 *)hdr.contents;
             words[0] = as.gpuResourceID._impl;
@@ -4658,7 +4702,7 @@ static NTSTATUS rt_build(void *p)
             make_resident_rt(hdr);
             atomic_fetch_add(&res_sbuf_cnt, 1);
             atomic_fetch_add(&res_sbuf_bytes, (u64)hdr.allocatedSize);
-            a->header_handle = (u64)(uintptr_t)(__bridge_retained void *)hdr;
+            a->header_handle = hand_out(hdr);
             a->header_gpu_va = hdr.gpuAddress;
             commit_residency_rt();
         } else if (a->kind == 0 && !do_refit) {

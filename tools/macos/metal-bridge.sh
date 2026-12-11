@@ -3766,6 +3766,12 @@ static void *ap_worker_main(void *unused)
                 }
                 [renc endEncoding];
                 [cb2 encodeSignalEvent:ap_done_ev value:job.done_val];
+                u64 done_v = job.done_val;
+                [cb2 addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                    if (done.status == MTLCommandBufferStatusError) {
+                        bump_shared_event(ap_done_ev, done_v);
+                    }
+                }];
                 track_drawable_gpu(cb2);
                 fgp_watch(d_real, 2, job.pace_dt);
                 [cb2 presentDrawable:d_real afterMinimumDuration:job.pace_dt];
@@ -3775,6 +3781,12 @@ static void *ap_worker_main(void *unused)
                 id<MTLCommandBuffer> cb_nop = [ap_queue commandBuffer];
                 [cb_nop encodeWaitForEvent:ap_ready_ev value:job.ready_val];
                 [cb_nop encodeSignalEvent:ap_done_ev value:job.done_val];
+                u64 done_v = job.done_val;
+                [cb_nop addCompletedHandler:^(id<MTLCommandBuffer> done) {
+                    if (done.status == MTLCommandBufferStatusError) {
+                        bump_shared_event(ap_done_ev, done_v);
+                    }
+                }];
                 [cb_nop commit];
             }
             job.out_c = nil;
@@ -4390,6 +4402,7 @@ static NTSTATUS present(void *p)
                                 }
                                 [ienc endEncoding];
 
+                                commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
                                 u64 fg_sync_qseq = queue_order_event ? ++queue_order_seq : 0;
                                 if (fg_sync_qseq > 0) [cb_interp encodeSignalEvent:queue_order_event value:fg_sync_qseq];
                                 [fg_retain addObject:fg];
@@ -4461,11 +4474,12 @@ static NTSTATUS present(void *p)
         }
         int pres_fence_armed = 0;
         if (__builtin_expect(fg_cal_cur != nil, 0)) {
-            commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
             rfence_armed = 0;
             render_barrier_pending = 0;
-            fg_cal_encode(commands, fg_cal_cur, fg_cal_prev, fg_cal_mv);
-            pres_fence_armed = 1;
+            if (fg_cal_encode(commands, fg_cal_cur, fg_cal_prev, fg_cal_mv)) {
+                pres_fence_armed = 1;
+            }
+            commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
         }
         if (__builtin_expect(fg_seeded_this_frame && fg_seed_dst != nil && present_src != nil, 0)) {
             commit_residency_added(0, NULL, NULL, NULL, NULL, NULL);
