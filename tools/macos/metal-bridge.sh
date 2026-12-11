@@ -1433,12 +1433,13 @@ static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *
 {
     if (gpu_dead()) return;
     os_unfair_lock_lock(&residency_lock);
+    int req_r = 0, req_rw = 0, req_rr = 0;
     if (residency_added || residency_wraps_added || residency_recent_added) {
         u64 n = 0;
         if (residency_added) {
             u64 t0 = measure ? now_ns() : 0;
             [residency commit];
-            if (residency_detach) [residency requestResidency];
+            if (residency_detach) { [residency requestResidency]; req_r = 1; }
             if (measure) {
                 u64 dt = now_ns() - t0;
                 if (ns_out) *ns_out += dt;
@@ -1451,7 +1452,7 @@ static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *
         if (residency_wraps_added) {
             u64 t0 = measure ? now_ns() : 0;
             [residency_wraps commit];
-            if (residency_detach) [residency_wraps requestResidency];
+            if (residency_detach) { [residency_wraps requestResidency]; req_rw = 1; }
             if (measure) {
                 u64 dt = now_ns() - t0;
                 if (ns_out) *ns_out += dt;
@@ -1464,7 +1465,7 @@ static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *
         if (residency_recent_added) {
             u64 t0 = measure ? now_ns() : 0;
             [residency_recent commit];
-            if (residency_detach) [residency_recent requestResidency];
+            if (residency_detach) { [residency_recent requestResidency]; req_rr = 1; }
             if (measure) {
                 u64 dt = now_ns() - t0;
                 if (ns_out) *ns_out += dt;
@@ -1475,6 +1476,20 @@ static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *
             n++;
         }
         if (measure && cnt_out) *cnt_out += n;
+    }
+    // Detached residency sets (`requestResidency` without queue attachment) can
+    // lapse after ~2 s without a refresh. Enforce the `residency_keep_ns`
+    // keepalive on submissions as well as on present so headless workloads and
+    // >2 s CPU stalls stay resident even when eager commits cleared `*_added`.
+    if (residency_detach && residency_keep_ns > 0) {
+        u64 now = now_ns();
+        if (now - residency_last_keep_ns >= residency_keep_ns) {
+            residency_last_keep_ns = now;
+            if (residency && !req_r) [residency requestResidency];
+            if (residency_wraps && !req_rw) [residency_wraps requestResidency];
+            if (residency_recent && !req_rr) [residency_recent requestResidency];
+            if (residency_rt) [residency_rt requestResidency];
+        }
     }
     os_unfair_lock_unlock(&residency_lock);
 }
