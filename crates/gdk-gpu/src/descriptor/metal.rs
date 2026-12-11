@@ -3791,6 +3791,24 @@ pub(crate) fn static_sampler_table(samplers: &[gdk_shader::emit::root::RootSampl
     Some(gpu)
 }
 
+/// D3D12's filter reduction as Metal's `MTLSamplerReductionMode`
+/// (`MACBOX_SAMPLER_REDUCTION=0`: always averaged, as before).
+fn sampler_reduction(filter: u32) -> u64 {
+    static ON: std::sync::LazyLock<bool> =
+        std::sync::LazyLock::new(|| std::env::var("MACBOX_SAMPLER_REDUCTION").as_deref() != Ok("0"));
+    static SEEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mode = match filter >> 7 & 3 {
+        2 => 1,
+        3 => 2,
+        _ => return 0,
+    };
+    let n = SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if n <= 3 || n.is_power_of_two() {
+        tracing::info!(n, filter = format_args!("{filter:#x}"), on = *ON, "metal: min/max reduction sampler");
+    }
+    if *ON { mode } else { 0 }
+}
+
 /// A D3D12 sampler description as Metal's.
 fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
     let filter = w[0];
@@ -3835,6 +3853,7 @@ fn sampler_args(w: &[u32; 13]) -> SamplerArgs {
         lod_max: u64::from(lod_max.to_bits()),
         border,
         normalized: 1,
+        reduction: sampler_reduction(filter),
         ..Default::default()
     }
 }

@@ -2634,3 +2634,90 @@ fn wave_read_first_lane_preserves_alignment_for_page_cache() {
     let [_, table] = &l.raw_loads;
     assert_eq!(table.len(), 1 + 2, "expected 1 walk (3 table reads), got {table:?}");
 }
+
+/// Image-UAV global-ticket reduction (AMD SPD pattern: `image_store` +
+/// `s_barrier` + returning `image_atomic_add` + `image_load` from UAV)
+/// must trigger `device_sync`, emitting `GloballyCoherent` (`0x4000`) on
+/// image UAV handles and device barriers (`dx.op.barrier(2)`) around the
+/// returning `image_atomic_add`.
+#[test]
+fn spd_image_uav_atomic_emits_globally_coherent_and_device_fences() {
+    let mimg = |op: u32, vdata: u8, vaddr: u8, srsrc: u8, dmask: u32, glc: bool| -> [u32; 2] {
+        [
+            0xF000_0000 | (op << 18) | (u32::from(glc) << 13) | (1 << 12) | (dmask << 8) | (1 << 3),
+            u32::from(vaddr) | (u32::from(vdata) << 8) | ((u32::from(srsrc) >> 2) << 16),
+        ]
+    };
+    let s_load_x8 = |sdst: u8, sbase: u8, byte_off: u32| -> [u32; 2] {
+        [
+            0x3D << 26 | 0x03 << 18 | (u32::from(sdst) << 6) | (u32::from(sbase) >> 1),
+            (125 << 25) | (byte_off & 0x001f_ffff),
+        ]
+    };
+    let mut words: Vec<u32> = vec![
+        0xBE85_0380, // s_mov_b32 s5, 0
+        s_load_x8(8, 4, 0)[0],
+        s_load_x8(8, 4, 0)[1],   // u0 ticket
+        s_load_x8(16, 4, 32)[0],
+        s_load_x8(16, 4, 32)[1], // u1 coarse
+        0x7E02_0281,             // v_mov_b32 v1, 1
+        0x7E04_0280,             // v_mov_b32 v2, 0
+        0x7E06_0280,             // v_mov_b32 v3, 0
+    ];
+    words.extend(mimg(0x08, 1, 2, 16, 1, false)); // image_store u1
+    words.push(0xBBFD_0000); // s_waitcnt_vscnt null, 0
+    words.push(0xBF8A_0000); // s_barrier
+    words.extend(mimg(0x11, 1, 2, 8, 1, true));  // image_atomic_add u0 glc
+    words.extend(mimg(0x00, 4, 2, 16, 1, false)); // image_load u1
+    words.extend(mimg(0x08, 4, 2, 16, 1, false)); // image_store u1
+    words.push(S_ENDPGM);
+
+    let lowered = lower_with(
+        &words,
+        vec![RootParam {
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            sgprs: 1,
+            base_register: 0,
+            user_data: 4,
+            slot: 0,
+        }],
+        vec![
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 4,
+                slot: 0,
+            },
+            UsedResource {
+                kind: ResourceType::Uav,
+                root: RootType::Table,
+                table_offset_dwords: 8,
+                lower_bound: 0,
+                stride: 0,
+                dwords: 8,
+                user_data: 4,
+                slot: 0,
+            },
+        ],
+    )
+    .expect("lower spd image uav");
+    assert!(
+        lowered.device_sync,
+        "expected image-UAV SPD shader to trigger device_sync"
+    );
+    assert!(
+        lowered.barrier_modes.contains(&Some(2)),
+        "expected DeviceMemoryBarrier (mode=2) around returning image_atomic_add, got {:?}",
+        lowered.barrier_modes
+    );
+    let msl = &lowered.msl.expect("direct MSL emitted").0;
+    assert!(
+        msl.contains("thread_scope_device"),
+        "expected device-scope fence in direct MSL output:\n{msl}"
+    );
+}

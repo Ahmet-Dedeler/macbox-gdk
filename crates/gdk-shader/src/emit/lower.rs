@@ -158,6 +158,12 @@ pub(crate) struct Lowered {
     /// Written typed-buffer calls, for structural tests of the dynamic path.
     #[cfg(test)]
     pub typed_buffer_calls: TypedBufferCalls,
+    /// Whether cross-threadgroup device synchronization was detected.
+    #[cfg(test)]
+    pub device_sync: bool,
+    /// Mode arguments of written `dx.op.barrier` calls.
+    #[cfg(test)]
+    pub barrier_modes: Vec<Option<i64>>,
     /// What the written module holds, for structural tests.
     #[cfg(test)]
     pub shape: Shape,
@@ -966,7 +972,8 @@ impl<'a> Lower<'a> {
                     && match &i.fields {
                         Fields::Buffer { cache, .. }
                         | Fields::Flat { cache, .. }
-                        | Fields::Smem { cache, .. } => cache.glc,
+                        | Fields::Smem { cache, .. }
+                        | Fields::Image { cache, .. } => cache.glc,
                         _ => false,
                     }
             });
@@ -975,9 +982,27 @@ impl<'a> Lower<'a> {
             let has_vscnt = insts().any(|i| i.name() == "s_waitcnt_vscnt");
             let has_mem_atomic = insts().any(|i| {
                 let n = i.name();
-                n.starts_with("buffer_atomic_") || n.starts_with("global_atomic_")
+                n.starts_with("buffer_atomic_")
+                    || n.starts_with("global_atomic_")
+                    || n.starts_with("image_atomic_")
             });
-            has_glc_mem || has_cache_inv || (has_vscnt && has_mem_atomic)
+            let has_returning_atomic = insts().any(|i| {
+                let n = i.name();
+                (n.starts_with("buffer_atomic_")
+                    || n.starts_with("global_atomic_")
+                    || n.starts_with("image_atomic_"))
+                    && match &i.fields {
+                        Fields::Buffer { cache, .. }
+                        | Fields::Flat { cache, .. }
+                        | Fields::Image { cache, .. } => cache.glc,
+                        _ => false,
+                    }
+            });
+            let has_barrier = insts().any(|i| i.name() == "s_barrier");
+            has_glc_mem
+                || has_cache_inv
+                || (has_vscnt && has_mem_atomic)
+                || (has_returning_atomic && writes_uavs && has_barrier)
         };
         let root_memory = x.res.scalar.iter().any(|s| matches!(s.1.param, MEMORY | USER_DATA))
             || insts().any(|i| i.name().starts_with("image_bvh"))
@@ -2176,6 +2201,8 @@ impl<'a> Lower<'a> {
             let masks = m.int_call_args(name, 4).into_iter().map(|x| x.map(|x| x as u32));
             offsets.into_iter().zip(masks).collect()
         };
+        #[cfg(test)]
+        let barrier_modes = self.s.m.int_call_args("dx.op.barrier", 1);
         let heap_writes_buf =
             (self.heap_domains & 4) != 0 || (self.heap[1] && self.heap_domains == 0);
         let heap_writes_tex =
@@ -2215,6 +2242,10 @@ impl<'a> Lower<'a> {
             rovs: self.s.flags & flags::ROVS != 0,
             #[cfg(test)]
             early_depth: self.s.flags & flags::EARLY_DEPTH_STENCIL != 0,
+            #[cfg(test)]
+            device_sync: self.device_sync,
+            #[cfg(test)]
+            barrier_modes,
             #[cfg(test)]
             lock_calls: [
                 "dx.op.isHelperLane.i1",
@@ -9704,6 +9735,7 @@ impl<'a> Lower<'a> {
             d16,
             tfe,
             lwe,
+            cache,
             ..
         } = &inst.fields
         else {
@@ -9777,11 +9809,15 @@ impl<'a> Lower<'a> {
             .copied()
             .ok_or("an untracked image")?;
         let store = name.starts_with("image_store");
+        let is_atomic = name.starts_with("image_atomic_");
         let uav = store
+            || is_atomic
             || self
                 .used_kind(src)
                 .is_some_and(|u| u.kind == ResourceType::Uav);
-        let props = (kind | if uav { 0x1000 } else { 0 }, 0x409);
+        let coherent = (!is_atomic && uav && cache.glc) || (self.device_sync && uav);
+        let coh_bit = if coherent { 0x4000 } else { 0 };
+        let props = (kind | if uav { 0x1000 } else { 0 } | coh_bit, 0x409);
         if let Some(op) = name.strip_prefix("image_atomic_") {
             // DXIL's atomic operations on a 32-bit integer texture UAV; the
             // old value returns with glc. Sub is the add of the negation.
@@ -9797,9 +9833,6 @@ impl<'a> Lower<'a> {
                 "swap" => 8,
                 "cmpswap" => u32::MAX,
                 _ => return Err(name),
-            };
-            let Fields::Image { cache, .. } = &inst.fields else {
-                unreachable!()
             };
             // 16-bit coordinates (a16) are read as `addr_val` reads them.
             if *d16 {
@@ -9889,8 +9922,11 @@ impl<'a> Lower<'a> {
                 // host device must support both (D3D12 options 9 and 11).
                 self.s.flags |= flags::INT64 | flags::ATOMIC64_TYPED | flags::ATOMIC64_HEAP;
             }
-            let h = self.handle(site, src, false, (kind | 0x1000, 0x105))?;
+            let h = self.handle(site, src, false, (kind | 0x1000 | coh_bit, 0x105))?;
             let at = self.begin_guarded(guard);
+            if self.device_sync && cache.glc {
+                self.barrier_with(self.cur, 2);
+            }
             let (ty, suffix) = if wide {
                 (i64t, "i64")
             } else {
@@ -9923,6 +9959,9 @@ impl<'a> Lower<'a> {
                     &args,
                 )
             };
+            if self.device_sync && cache.glc {
+                self.barrier_with(self.cur, 2);
+            }
             let r = if wide {
                 let (lo, hi) = self.split64(r);
                 vec![lo, hi]

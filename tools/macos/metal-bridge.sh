@@ -73,7 +73,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 30
+#define ABI 31
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -5877,6 +5877,24 @@ static const char *CLEAR_UAV_SOURCE =
     "}\n"
     "kernel void scale_tex3d_f(texture3d<float, access::read_write> d [[texture(0)]], constant ClearUavArgs &a [[buffer(0)]], uint3 p [[thread_position_in_grid]]) {\n"
     "    if (p.x < a.w && p.y < a.h && p.z < a.slices) { uint3 c = uint3(a.x0 + p.x, a.y0 + p.y, a.z0 + p.z); d.write(d.read(c) * as_type<float>(a.v.x), c); }\n"
+    "}\n"
+    "kernel void clear_tex1d_f(texture1d<float, access::write> d [[texture(0)]], constant ClearUavArgs &a [[buffer(0)]], uint p [[thread_position_in_grid]]) {\n"
+    "    if (p < a.w) d.write(as_type<float4>(a.v), a.x0 + p);\n"
+    "}\n"
+    "kernel void clear_tex1d_u(texture1d<uint, access::write> d [[texture(0)]], constant ClearUavArgs &a [[buffer(0)]], uint p [[thread_position_in_grid]]) {\n"
+    "    if (p < a.w) d.write(a.v, a.x0 + p);\n"
+    "}\n"
+    "kernel void clear_tex1d_i(texture1d<int, access::write> d [[texture(0)]], constant ClearUavArgs &a [[buffer(0)]], uint p [[thread_position_in_grid]]) {\n"
+    "    if (p < a.w) d.write(as_type<int4>(a.v), a.x0 + p);\n"
+    "}\n"
+    "kernel void clear_tex1da_f(texture1d_array<float, access::write> d [[texture(0)]], constant ClearUavArgs &a [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    if (p.x < a.w && p.y < a.slices) d.write(as_type<float4>(a.v), a.x0 + p.x, p.y);\n"
+    "}\n"
+    "kernel void clear_tex1da_u(texture1d_array<uint, access::write> d [[texture(0)]], constant ClearUavArgs &a [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    if (p.x < a.w && p.y < a.slices) d.write(a.v, a.x0 + p.x, p.y);\n"
+    "}\n"
+    "kernel void clear_tex1da_i(texture1d_array<int, access::write> d [[texture(0)]], constant ClearUavArgs &a [[buffer(0)]], uint2 p [[thread_position_in_grid]]) {\n"
+    "    if (p.x < a.w && p.y < a.slices) d.write(as_type<int4>(a.v), a.x0 + p.x, p.y);\n"
     "}\n";
 
 static id<MTLComputePipelineState> spatial_upscale_pipeline(int dst_rgb9e5)
@@ -6101,26 +6119,28 @@ struct clear_uav_args { uint32_t v[4]; uint32_t x0, y0, w, h, slices, channels, 
 
 static id<MTLComputePipelineState> clear_uav_pipeline(u64 mode)
 {
-    static id<MTLComputePipelineState> made[13];
+    static id<MTLComputePipelineState> made[19];
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         NSError *e = nil;
         id<MTLLibrary> l = [device newLibraryWithSource:[NSString stringWithUTF8String:CLEAR_UAV_SOURCE] options:nil error:&e];
-        static NSString *names[13] = {
+        static NSString *names[19] = {
             @"clear_buf_u32",
             @"clear_tex2d_f", @"clear_tex2d_u", @"clear_tex2d_i",
             @"clear_tex2da_f", @"clear_tex2da_u", @"clear_tex2da_i",
             @"clear_tex3d_f", @"clear_tex3d_u", @"clear_tex3d_i",
             @"scale_tex3d_f",
-            @"inline_copy_u32", @"inline_fill_u32"
+            @"inline_copy_u32", @"inline_fill_u32",
+            @"clear_tex1d_f", @"clear_tex1d_u", @"clear_tex1d_i",
+            @"clear_tex1da_f", @"clear_tex1da_u", @"clear_tex1da_i"
         };
-        for (int i = 0; i < 13; i++) {
+        for (int i = 0; i < 19; i++) {
             id<MTLFunction> f = [l newFunctionWithName:names[i]];
             made[i] = f ? [device newComputePipelineStateWithFunction:f error:&e] : nil;
             if (!made[i]) fprintf(stderr, "macbox_metal: clear_uav[%d] failed: %s\n", i, e.localizedDescription.UTF8String ?: "?");
         }
     });
-    return mode < 13 ? made[mode] : nil;
+    return mode < 19 ? made[mode] : nil;
 }
 
 // Compute kernels for GPU-side indirect RECTANGLE_LIST vertex expansion (3 corners -> 6 triangle vertices).

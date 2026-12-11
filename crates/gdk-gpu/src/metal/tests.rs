@@ -2075,6 +2075,306 @@ fn med3_with_float_consumer_sanitizes_nan_under_fast_math() {
     }
 }
 
+/// Reproduces a single-pass multi-threadgroup image-UAV reduction (AMD SPD
+/// global-ticket pattern used by single-pass auto-exposure):
+///   1. Every threadgroup `g` stores a coarse float value into a 2D `R32_FLOAT`
+///      UAV texture (`u1`) at `(g, 0)`.
+///   2. Drains stores (`s_waitcnt_vscnt 0`) + `s_barrier` and atomically
+///      increments a global ticket counter in a 2D `R32_UINT` UAV texture
+///      (`u0`) at `(0, 0)` with `image_atomic_add ... glc`.
+///   3. The last threadgroup (`old == groups - 1`) resets `u0(0, 0)` to 0,
+///      reads all `groups` coarse texels from `u1` via `image_load`, sums them,
+///      and stores the sum to buffer UAV `u2`.
+/// Without `GloballyCoherent` (`0x4000`) on image UAV handles and device fences
+/// around the ticket `image_atomic_add`, per-core L1 texture caches on Apple
+/// Silicon are not coherent across threadgroups and the final group reads stale
+/// or zeroed coarse texels.
+#[test]
+fn spd_image_uav_global_ticket_reduction_is_coherent() {
+    use crate::descriptor::metal::Entry;
+    use gdk_shader::emit::{self, Options};
+    use gdk_shader::emit::root::{Visibility, with_root_signature};
+    use gdk_shader::native::{ComputeIo, StageIo};
+    use gdk_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+
+    let name = "spd_image_uav_global_ticket_reduction_is_coherent";
+    let Some(m) = bridge(name) else { return };
+
+    const GROUPS: u32 = 256;
+    const ITERS: u32 = 48;
+
+    let s_mov_b32 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0;
+    let s_load_x4 = |sdst: u8, sbase: u8, byte_off: u32| -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (u32::from(sdst) << 6) | (u32::from(sbase) >> 1),
+            (125 << 25) | (byte_off & 0x001f_ffff),
+        ]
+    };
+    let s_load_x8 = |sdst: u8, sbase: u8, byte_off: u32| -> [u32; 2] {
+        [
+            0x3D << 26 | 0x03 << 18 | (u32::from(sdst) << 6) | (u32::from(sbase) >> 1),
+            (125 << 25) | (byte_off & 0x001f_ffff),
+        ]
+    };
+    let v_mov = |vdst: u8, src0: u32| 0x7E00_0200 | (u32::from(vdst) << 17) | src0;
+    let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u32| {
+        (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0
+    };
+    let mimg = |op: u32, vdata: u8, vaddr: u8, srsrc: u8, dmask: u32, glc: bool| -> [u32; 2] {
+        [
+            0xF000_0000 | (op << 18) | (u32::from(glc) << 13) | (1 << 12) | (dmask << 8) | (1 << 3),
+            u32::from(vaddr) | (u32::from(vdata) << 8) | ((u32::from(srsrc) >> 2) << 16),
+        ]
+    };
+    let mubuf = |op: u32, vaddr: u8, vdata: u8, srsrc: u8| -> [u32; 2] {
+        [
+            0xE000_0000 | (op << 18) | (1 << 12),
+            u32::from(vaddr) | (u32::from(vdata) << 8) | ((u32::from(srsrc) >> 2) << 16) | (128 << 24),
+        ]
+    };
+    let s_cbranch_scc0 = |rel: i16| 0xBF84_0000 | (rel as u16 as u32);
+    let s_cbranch_scc1 = |rel: i16| 0xBF85_0000 | (rel as u16 as u32);
+    let s_cmp_eq_u32_lit = |s0: u8| 0xBF06_0000 | (0xFF << 8) | u32::from(s0);
+    let s_cmp_lt_u32_lit = |s0: u8| 0xBF0A_0000 | (0xFF << 8) | u32::from(s0);
+    let s_add_u32 = |sdst: u8, s0: u8, src1: u32| 0x8000_0000 | (u32::from(sdst) << 16) | (src1 << 8) | u32::from(s0);
+    let v_readfirstlane = |sdst: u8, vsrc: u8| 0x7E00_0400 | (u32::from(sdst) << 17) | (256 + u32::from(vsrc));
+
+    let mut empty_dxbc = Vec::with_capacity(32);
+    empty_dxbc.extend_from_slice(b"DXBC");
+    empty_dxbc.extend_from_slice(&[0u8; 16]);
+    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
+    let container_in = Container::parse(&empty_dxbc).expect("empty dxbc");
+
+    let mut words: Vec<u32> = vec![
+        s_mov_b32(5, 0x80),
+        s_load_x8(8, 4, 0)[0],
+        s_load_x8(8, 4, 0)[1],
+        s_load_x8(16, 4, 32)[0],
+        s_load_x8(16, 4, 32)[1],
+        s_load_x4(24, 4, 64)[0],
+        s_load_x4(24, 4, 64)[1],
+        v_mov(1, 0),
+        v_mov(2, 7),
+        v_mov(3, 128),
+        // 1. image_store u1(tgid_x, 0) = val
+        mimg(0x08, 1, 2, 16, 1, false)[0],
+        mimg(0x08, 1, 2, 16, 1, false)[1],
+        // 2. s_waitcnt_vscnt null, 0
+        0xBBFD_0000,
+        // 3. s_barrier
+        0xBF8A_0000,
+        // 4. image_atomic_add u0(0, 0) += 1 (glc=true returns old ticket)
+        v_mov(4, 128 + 1),
+        v_mov(5, 128),
+        v_mov(6, 128),
+        mimg(0x11, 4, 5, 8, 1, true)[0],
+        mimg(0x11, 4, 5, 8, 1, true)[1],
+        // 5. if old != GROUPS - 1 -> exit
+        v_readfirstlane(28, 4),
+        s_cmp_eq_u32_lit(28),
+        GROUPS - 1,
+    ];
+    let branch_to_end_idx = words.len();
+    words.push(0);
+
+    words.extend([
+        v_mov(4, 128),
+        mimg(0x08, 4, 5, 8, 1, false)[0],
+        mimg(0x08, 4, 5, 8, 1, false)[1],
+        s_mov_b32(29, 128),
+        v_mov(7, 128),
+    ]);
+    let loop_top = words.len();
+    words.extend([
+        v_mov(2, 29),
+        mimg(0x00, 8, 2, 16, 1, false)[0],
+        mimg(0x00, 8, 2, 16, 1, false)[1],
+        vop2(0x03, 7, 7, 256 + 8),
+        s_add_u32(29, 29, 128 + 1),
+        s_cmp_lt_u32_lit(29),
+        GROUPS,
+    ]);
+    let back_rel = (loop_top as isize - (words.len() as isize + 1)) as i16;
+    words.push(s_cbranch_scc1(back_rel));
+    words.extend([
+        v_mov(9, 128),
+        mubuf(0x1c, 9, 7, 24)[0],
+        mubuf(0x1c, 9, 7, 24)[1],
+    ]);
+    let end_idx = words.len();
+    words[branch_to_end_idx] = s_cbranch_scc0((end_idx as isize - (branch_to_end_idx as isize + 1)) as i16);
+    words.push(0xBF81_0000);
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![
+            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 8, user_data: 4, slot: 1 },
+            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 8, lower_bound: 0, stride: 0, dwords: 8, user_data: 4, slot: 1 },
+            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 16, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2: (7 << 1) | (1 << 7), threads: [1, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let ir = gdk_shader::ir::build(&native.code, false, 16).expect("spd ir");
+    let st = gdk_shader::structure::structure(&ir).expect("spd st");
+    let res = gdk_shader::resource::track(&ir, &native.layout, HwStage::Cs, Some(&st)).expect("spd res");
+    let io = gdk_shader::io::raise(&ir, &native).expect("spd io");
+    let opts = Options {
+        host_wave32: true,
+        narrow_waves: true,
+        fast_math: true,
+        fast_flush: true,
+        ..Default::default()
+    };
+    let sh = emit::emit_with(&container_in, &native, &ir, &st, &io, &res, opts).expect("emit spd");
+    let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
+    let cont = with_root_signature(&sh.dxil, &built.root.serialize()).expect("sig");
+    let pipe = match m.compute_pipeline(&cont, false) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("spd pipeline failed: {e}"),
+    };
+
+    let ticket_tex = m.texture(TextureArgs {
+        kind: texture::kind::TWO,
+        format: super::format::mtl::R32_UINT,
+        width: 1,
+        height: 1,
+        depth: 1,
+        layers: 1,
+        levels: 1,
+        samples: 1,
+        usage: 1 | 2,
+        ..Default::default()
+    }).expect("ticket_tex");
+    let coarse_tex = m.texture(TextureArgs {
+        kind: texture::kind::TWO,
+        format: super::format::mtl::R32_FLOAT,
+        width: GROUPS as u64,
+        height: 1,
+        depth: 1,
+        layers: 1,
+        levels: 1,
+        samples: 1,
+        usage: 1 | 2,
+        ..Default::default()
+    }).expect("coarse_tex");
+    let out_buf = m.new_buffer(64).expect("out_buf");
+    let heap = Memory::new(0x1_0000);
+    let wh = m.wrap(heap.at, heap.len).expect("wrap heap");
+    // SAFETY: `heap` holds well over 3 Entries.
+    unsafe {
+        let e = heap.at.cast::<Entry>();
+        e.add(0).write(Entry { gpu: 0, view: ticket_tex.resource_id, metadata: 0 });
+        e.add(1).write(Entry { gpu: 0, view: coarse_tex.resource_id, metadata: 0 });
+        e.add(2).write(Entry { gpu: out_buf.gpu, view: 0, metadata: 64 });
+    }
+
+    {
+        let mut s = Stream::default();
+        s.clear_uav(2, ticket_tex.handle, 0, 1 | (1u64 << 32), 1, [0; 4]);
+        s.barrier();
+        let ser = m.submit(&mut s).expect("clear ticket");
+        assert!(m.wait(ser, Duration::from_secs(5)) >= ser);
+    }
+
+    for iter in 1..=ITERS {
+        let val = iter as f32;
+        let mut args = [0u8; 64];
+        args[0..4].copy_from_slice(&val.to_bits().to_le_bytes());
+        let mut s = Stream::default();
+        s.dispatch(pipe.handle, pipe.threads, (wh.handle, 0), &args, [GROUPS, 1, 1]);
+        s.barrier();
+        let ser = m.submit(&mut s).expect("submit spd");
+        assert!(m.wait(ser, Duration::from_secs(5)) >= ser);
+        assert_eq!(m.errors(), 0);
+        // SAFETY: GPU finished.
+        let got_bits = unsafe { *(out_buf.cpu as *const u32) };
+        let got = f32::from_bits(got_bits);
+        let want = val * GROUPS as f32;
+        assert_eq!(
+            got, want,
+            "SPD image-UAV global-ticket reduction mismatch on iter {iter}: got {got} (want {want})"
+        );
+    }
+
+    for h in [pipe.handle, out_buf.handle, coarse_tex.handle, ticket_tex.handle, wh.handle] {
+        m.release(h);
+    }
+}
+
+#[test]
+fn clear_uav_1d_texture_writes_all_texels() {
+    let name = "clear_uav_1d_texture_writes_all_texels";
+    let Some(m) = bridge(name) else { return };
+
+    let tex1d = m.texture(TextureArgs {
+        kind: texture::kind::ONE,
+        format: super::format::mtl::R32_FLOAT,
+        width: 16,
+        height: 1,
+        depth: 1,
+        layers: 1,
+        levels: 1,
+        samples: 1,
+        usage: 1 | 2,
+        ..Default::default()
+    }).expect("1D texture");
+    let out = Memory::new(4096);
+    let ow = m.wrap(out.at, out.len).expect("wrap out");
+    let clear_f = 3.25f32;
+    let mut s = Stream::default();
+    s.clear_uav(13, tex1d.handle, 0, 16 | (1u64 << 32), 1, [clear_f.to_bits(), 0, 0, 0]);
+    s.barrier();
+    s.download(tex1d.handle, 0, 0, [0; 3], [16, 1, 1], ow.handle, 0, 256, 256);
+    let ser = m.submit(&mut s).expect("submit 1D clear");
+    assert!(m.wait(ser, Duration::from_secs(5)) >= ser);
+    assert_eq!(m.errors(), 0);
+    for i in 0..16 {
+        let got = f32::from_bits(out.words()[i]);
+        assert_eq!(got, clear_f, "1D UAV clear texel {i}: got {got}, want {clear_f}");
+    }
+    for h in [ow.handle, tex1d.handle] {
+        m.release(h);
+    }
+}
+
+#[test]
+fn sampler_reduction_mode_min_max_builds() {
+    let name = "sampler_reduction_mode_min_max_builds";
+    let Some(m) = bridge(name) else { return };
+
+    for reduction in [1u64, 2u64] {
+        let s = m.sampler(SamplerArgs {
+            min: 1,
+            mag: 1,
+            mip: 1,
+            u: 0,
+            v: 0,
+            w: 0,
+            anisotropy: 1,
+            lod_max: u64::from(f32::MAX.to_bits()),
+            normalized: 1,
+            reduction,
+            ..Default::default()
+        }).expect("min/max reduction sampler");
+        assert_ne!(s.handle, 0);
+        assert_ne!(s.resource_id, 0);
+        m.release(s.handle);
+    }
+}
+
 #[cfg(macbox_dxc_metal)]
 #[test]
 fn msaa_resolve_resolves_4x_color_target_direct_and_non_rt_fallback() {

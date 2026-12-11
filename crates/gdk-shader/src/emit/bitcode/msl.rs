@@ -1867,6 +1867,12 @@ static inline float msl_f16_to_f32(uint x) { return float(as_type<half>(ushort(x
                     flags.push("mem_flags::mem_texture");
                 }
                 if sync_tg {
+                    if (mode & 2) != 0 {
+                        let _ = writeln!(
+                            self.out,
+                            "{ind}atomic_thread_fence(mem_flags::mem_device | mem_flags::mem_texture, memory_order_seq_cst, thread_scope_device);"
+                        );
+                    }
                     if flags.is_empty() {
                         flags.push("mem_flags::mem_none");
                     }
