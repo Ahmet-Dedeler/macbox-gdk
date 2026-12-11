@@ -3592,7 +3592,6 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const super::Barri
                 }
                 if !ok {
                     res_handles.clear();
-                    res_gpu_ranges.clear();
                 }
             }
             if r.wave_plan && r.wave.active && !hard_global && syncs.is_empty() && r.pass.is_none() {
@@ -3987,7 +3986,6 @@ extern "system" fn barrier_groups(this: This, count: u32, groups_ptr: *const u8)
                 }
                 if !ok {
                     res_handles.clear();
-                    res_gpu_ranges.clear();
                 }
             }
             if r.wave_plan && r.wave.active && !global_barrier && syncs.is_empty() && r.pass.is_none() {
