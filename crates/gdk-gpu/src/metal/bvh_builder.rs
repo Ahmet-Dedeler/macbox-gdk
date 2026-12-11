@@ -286,10 +286,15 @@ fn select_evictable_blases(
     out
 }
 
-/// Single 16 MiB ring staging buffer for decoded format 53 indices, format 16
-/// vertices, and TLAS instance descriptors — eliminates per-geometry buffer
-/// allocations and residency-set churn while staying compact on 24 GiB Macs.
-const RT_STAGING_SIZE: usize = 16 << 20;
+/// 4-chunk 48 MiB BLAS staging ring (waits only on async `rt_event` per chunk,
+/// never stalling on main-queue `rt_tlas_event`) and dedicated 4-chunk 4 MiB
+/// TLAS instance staging ring (waits only on `rt_tlas_event`).
+const BLAS_STAGING_CHUNKS: usize = 4;
+const BLAS_STAGING_CHUNK_SIZE: usize = 12 << 20;
+const BLAS_STAGING_SIZE: usize = BLAS_STAGING_CHUNKS * BLAS_STAGING_CHUNK_SIZE;
+const TLAS_STAGING_CHUNKS: usize = 4;
+const TLAS_STAGING_CHUNK_SIZE: usize = 1 << 20;
+const TLAS_STAGING_SIZE: usize = TLAS_STAGING_CHUNKS * TLAS_STAGING_CHUNK_SIZE;
 
 /// Returns true if `[va, va + len)` is committed readable memory in the title's
 /// address space (`VirtualQuery`), preventing access violations on GPU-only or
@@ -318,7 +323,7 @@ fn is_readable(va: u64, len: usize) -> bool {
         }
         let va_u = va as usize;
         let req_end = va_u.saturating_add(len);
-        let epoch = TLAS_BUILT.load(Ordering::Relaxed);
+        let epoch = super::memory::epochs().0;
         let hit = VQ_CACHE.with(|c| {
             let mut c = c.borrow_mut();
             if c.epoch != epoch {
@@ -367,47 +372,120 @@ fn is_readable(va: u64, len: usize) -> bool {
     }
 }
 
-struct StagingRing {
+struct ChunkedStagingRing<const N: usize> {
     handle: u64,
     cpu: *mut u8,
-    cap: usize,
-    head: usize,
+    chunk_size: usize,
+    cur_chunk: usize,
+    chunk_off: usize,
+    chunk_sig: [u64; N],
 }
 // SAFETY: `cpu` points into a shared Metal buffer valid for the process lifetime,
-// and all accesses are serialized under `RT_STAGING`'s mutex.
-unsafe impl Send for StagingRing {}
+// and all accesses are serialized under its mutex.
+unsafe impl<const N: usize> Send for ChunkedStagingRing<N> {}
 
-static RT_STAGING: OnceLock<Mutex<Option<StagingRing>>> = OnceLock::new();
+impl<const N: usize> ChunkedStagingRing<N> {
+    fn alloc(
+        &mut self,
+        need: usize,
+        wait_fn: impl FnOnce(u64),
+    ) -> Option<(u64, u64, *mut u8)> {
+        if need > self.chunk_size {
+            return None;
+        }
+        if self.chunk_off + need > self.chunk_size {
+            self.cur_chunk = (self.cur_chunk + 1) % N;
+            self.chunk_off = 0;
+            let sig = self.chunk_sig[self.cur_chunk];
+            if sig != 0 {
+                wait_fn(sig);
+                self.chunk_sig[self.cur_chunk] = 0;
+            }
+        }
+        let off = self.cur_chunk * self.chunk_size + self.chunk_off;
+        self.chunk_off += need;
+        // SAFETY: `off + need <= N * self.chunk_size`.
+        let ptr = unsafe { self.cpu.add(off) };
+        Some((self.handle, off as u64, ptr))
+    }
+
+    fn stamp(&mut self, sig: u64, span_bytes: usize) {
+        if sig == 0 {
+            return;
+        }
+        self.chunk_sig[self.cur_chunk] = self.chunk_sig[self.cur_chunk].max(sig);
+        if span_bytes > self.chunk_off {
+            let prev = (self.cur_chunk + N - 1) % N;
+            self.chunk_sig[prev] = self.chunk_sig[prev].max(sig);
+        }
+    }
+}
+
+static RT_BLAS_STAGING: OnceLock<Mutex<Option<ChunkedStagingRing<BLAS_STAGING_CHUNKS>>>> = OnceLock::new();
+static RT_TLAS_STAGING: OnceLock<Mutex<Option<ChunkedStagingRing<TLAS_STAGING_CHUNKS>>>> = OnceLock::new();
 
 fn alloc_staging(m: &super::Metal, bytes: usize) -> Option<(u64, u64, *mut u8)> {
     let need = (bytes.max(16) + 15) & !15;
-    if need > RT_STAGING_SIZE {
-        return None;
-    }
-    let cell = RT_STAGING.get_or_init(|| Mutex::new(None));
+    let cell = RT_BLAS_STAGING.get_or_init(|| Mutex::new(None));
     let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
     let ring = match guard.as_mut() {
         Some(r) => r,
         None => {
-            let buf = m.new_buffer(RT_STAGING_SIZE)?;
-            guard.insert(StagingRing {
+            let buf = m.new_buffer_unzeroed(BLAS_STAGING_SIZE)?;
+            guard.insert(ChunkedStagingRing {
                 handle: buf.handle,
                 cpu: buf.cpu as *mut u8,
-                cap: RT_STAGING_SIZE,
-                head: 0,
+                chunk_size: BLAS_STAGING_CHUNK_SIZE,
+                cur_chunk: 0,
+                chunk_off: 0,
+                chunk_sig: [0; BLAS_STAGING_CHUNKS],
             })
         }
     };
-    if ring.head + need > ring.cap {
-        // Wait for in-flight BLAS/TLAS builds before reusing offset 0.
-        m.rt_wait_idle();
-        ring.head = 0;
+    ring.alloc(need, |sig| m.rt_wait_blas(sig))
+}
+
+fn stamp_blas_staging(sig: u64, bytes: usize) {
+    if sig == 0 || bytes == 0 {
+        return;
     }
-    let off = ring.head;
-    ring.head += need;
-    // SAFETY: `off + need <= ring.cap`.
-    let ptr = unsafe { ring.cpu.add(off) };
-    Some((ring.handle, off as u64, ptr))
+    if let Some(cell) = RT_BLAS_STAGING.get()
+        && let Some(ring) = cell.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        ring.stamp(sig, bytes);
+    }
+}
+
+fn alloc_tlas_staging(m: &super::Metal, bytes: usize) -> Option<(u64, u64, *mut u8)> {
+    let need = (bytes.max(64) + 15) & !15;
+    let cell = RT_TLAS_STAGING.get_or_init(|| Mutex::new(None));
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    let ring = match guard.as_mut() {
+        Some(r) => r,
+        None => {
+            let buf = m.new_buffer_unzeroed(TLAS_STAGING_SIZE)?;
+            guard.insert(ChunkedStagingRing {
+                handle: buf.handle,
+                cpu: buf.cpu as *mut u8,
+                chunk_size: TLAS_STAGING_CHUNK_SIZE,
+                cur_chunk: 0,
+                chunk_off: 0,
+                chunk_sig: [0; TLAS_STAGING_CHUNKS],
+            })
+        }
+    };
+    ring.alloc(need, |sig| m.rt_wait_tlas(sig))
+}
+
+fn stamp_tlas_staging(sig: u64, bytes: usize) {
+    if sig == 0 || bytes == 0 {
+        return;
+    }
+    if let Some(cell) = RT_TLAS_STAGING.get()
+        && let Some(ring) = cell.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
+    {
+        ring.stamp(sig, bytes);
+    }
 }
 
 fn blas_map() -> &'static RwLock<HashMap<u64, BlasEntry>> {
@@ -618,7 +696,7 @@ struct PreparedBlas {
     _refit_lease: Option<Arc<AccelLease>>,
 }
 
-fn flush_blas_batch(m: &super::Metal, batch: &mut Vec<PreparedBlas>, tlas_gen: u64) {
+fn flush_blas_batch(m: &super::Metal, batch: &mut Vec<PreparedBlas>, tlas_gen: u64, batch_staging: usize) {
     if batch.is_empty() {
         return;
     }
@@ -641,7 +719,8 @@ fn flush_blas_batch(m: &super::Metal, batch: &mut Vec<PreparedBlas>, tlas_gen: u
         })
         .collect();
 
-    if m.rt_build_blas_batch(&mut jobs, false) {
+    if let Some(sig) = m.rt_build_blas_batch(&mut jobs, false) {
+        stamp_blas_staging(sig, batch_staging);
         let mut retired: Vec<Arc<AccelLease>> = Vec::new();
         let mut map = blas_map().write().unwrap_or_else(|e| e.into_inner());
         let mut aliases_guard = BLAS_ALIAS.get().map(|a| a.write().unwrap_or_else(|e| e.into_inner()));
@@ -713,11 +792,12 @@ fn shadow_build_batch(count: u32, descs: *const u8) {
     if !is_readable(descs as u64, total_bytes) {
         return;
     }
+    let _wc = super::memory::WrapCacheGuard::enter();
     let slice = unsafe { std::slice::from_raw_parts(descs.cast::<D3d12BuildDesc>(), count as usize) };
     let tlas_gen = TLAS_BUILT.load(Ordering::Relaxed);
     let mut blas_batch: Vec<PreparedBlas> = Vec::new();
     let mut batch_staging = 0usize;
-    let staging_flush_limit = RT_STAGING_SIZE / 4;
+    let staging_flush_limit = BLAS_STAGING_CHUNK_SIZE / 2;
     for d in slice {
         if d.dest_va == 0 || d.inputs.num_descs == 0 {
             continue;
@@ -725,7 +805,7 @@ fn shadow_build_batch(count: u32, descs: *const u8) {
         match d.inputs.ty {
             1 => {
                 if blas_batch.len() >= 32 || batch_staging >= staging_flush_limit {
-                    flush_blas_batch(m, &mut blas_batch, tlas_gen);
+                    flush_blas_batch(m, &mut blas_batch, tlas_gen, batch_staging);
                     batch_staging = 0;
                 }
                 if let Some((prep, used_staging)) = prepare_blas(m, d, tlas_gen) {
@@ -734,21 +814,26 @@ fn shadow_build_batch(count: u32, descs: *const u8) {
                 }
             }
             0 => {
-                flush_blas_batch(m, &mut blas_batch, tlas_gen);
+                flush_blas_batch(m, &mut blas_batch, tlas_gen, batch_staging);
                 batch_staging = 0;
                 shadow_build_tlas(m, d);
             }
             _ => {}
         }
     }
-    flush_blas_batch(m, &mut blas_batch, tlas_gen);
+    flush_blas_batch(m, &mut blas_batch, tlas_gen, batch_staging);
 }
 
-/// Decodes Xbox GDK packed index format 53 into `R16_UINT` triangle indices
-/// (`3 * triangles` entries). `swap` exchanges corners 0 and 2 (geometry stride bit 15).
-pub(crate) fn decode_format53_indices(src: &[u8], triangles: usize, swap: bool) -> Option<Vec<u16>> {
-    if src.len() < 12 {
-        return None;
+/// Decodes Xbox GDK packed index format 53 directly into `out` (`3 * triangles`
+/// `R16_UINT` entries). `swap` exchanges corners 0 and 2 (geometry stride bit 15).
+pub(crate) fn decode_format53_indices_into(
+    src: &[u8],
+    triangles: usize,
+    swap: bool,
+    out: &mut [u16],
+) -> bool {
+    if src.len() < 12 || out.len() < triangles * 3 {
+        return false;
     }
     let u32_at = |off: usize| -> Option<u32> {
         let bytes: [u8; 4] = src.get(off..off + 4)?.try_into().ok()?;
@@ -758,20 +843,28 @@ pub(crate) fn decode_format53_indices(src: &[u8], triangles: usize, swap: bool) 
         let bytes: [u8; 2] = src.get(off..off + 2)?.try_into().ok()?;
         Some(u16::from_le_bytes(bytes))
     };
-    let blocks = (u32_at(0)? & 0x1FFFF) as usize;
-    let words = u32_at(4)? as usize;
-    let first = 12usize.checked_add(blocks.checked_mul(16)?)?;
-    let at = first.checked_add(words.checked_mul(4)?)?;
-    let mut out = Vec::with_capacity(triangles * 3);
+    let Some(w0) = u32_at(0) else { return false };
+    let Some(w1) = u32_at(4) else { return false };
+    let blocks = (w0 & 0x1FFFF) as usize;
+    let words = w1 as usize;
+    let Some(first) = blocks.checked_mul(16).and_then(|b| 12usize.checked_add(b)) else {
+        return false;
+    };
+    let Some(at) = words.checked_mul(4).and_then(|w| first.checked_add(w)) else {
+        return false;
+    };
     for t in 0..triangles {
+        let dst = t * 3;
         if t >= words {
-            out.extend_from_slice(&[0, 0, 0]);
+            out[dst] = 0;
+            out[dst + 1] = 0;
+            out[dst + 2] = 0;
             continue;
         }
-        let tri = u32_at(first + 4 * t)?;
+        let Some(tri) = u32_at(first + 4 * t) else { return false };
         let blk = (tri >> 21) as usize;
-        let rec0 = u32_at(12 + 16 * blk)?;
-        let rec1 = u32_at(16 + 16 * blk)?;
+        let Some(rec0) = u32_at(12 + 16 * blk) else { return false };
+        let Some(rec1) = u32_at(16 + 16 * blk) else { return false };
         let base = ((((rec0 >> 14) & 1) << 16) | (rec1 & 0xFFFF)) as usize;
         let mut c0 = (tri & 0x7F) as usize;
         let c1 = ((tri >> 7) & 0x7F) as usize;
@@ -779,21 +872,28 @@ pub(crate) fn decode_format53_indices(src: &[u8], triangles: usize, swap: bool) 
         if swap {
             std::mem::swap(&mut c0, &mut c2);
         }
-        out.push(u16_at(at + 2 * (base + c0)).unwrap_or(0));
-        out.push(u16_at(at + 2 * (base + c1)).unwrap_or(0));
-        out.push(u16_at(at + 2 * (base + c2)).unwrap_or(0));
+        out[dst] = u16_at(at + 2 * (base + c0)).unwrap_or(0);
+        out[dst + 1] = u16_at(at + 2 * (base + c1)).unwrap_or(0);
+        out[dst + 2] = u16_at(at + 2 * (base + c2)).unwrap_or(0);
     }
-    Some(out)
+    true
+}
+
+#[cfg(test)]
+pub(crate) fn decode_format53_indices(src: &[u8], triangles: usize, swap: bool) -> Option<Vec<u16>> {
+    let mut out = vec![0u16; triangles * 3];
+    decode_format53_indices_into(src, triangles, swap, &mut out).then_some(out)
 }
 
 /// Decodes Xbox GDK quantized vertex format 16 (32-byte header immediately
-/// preceding `verts` + 8-byte vertices at `stride`) into `R32G32B32_FLOAT`.
-pub(crate) fn decode_format16_vertices(
+/// preceding `verts` + 8-byte vertices at `stride`) directly into `out`.
+pub(crate) fn decode_format16_vertices_into(
     header: &[u32; 8],
     verts: &[u8],
     count: usize,
     stride: usize,
-) -> Vec<[f32; 3]> {
+    out: &mut [[f32; 3]],
+) {
     let offset = [
         f32::from_bits(header[0]),
         f32::from_bits(header[1]),
@@ -806,11 +906,10 @@ pub(crate) fn decode_format16_vertices(
         f32::from_bits(header[6]),
     ];
     let step = stride.max(8);
-    let mut out = Vec::with_capacity(count);
-    for v in 0..count {
+    for (v, dst) in out.iter_mut().take(count).enumerate() {
         let off = v * step;
         let Some(chunk) = verts.get(off..off + 8) else {
-            out.push([0.0; 3]);
+            *dst = [0.0; 3];
             continue;
         };
         let d0 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
@@ -821,12 +920,27 @@ pub(crate) fn decode_format16_vertices(
             q[1] as f32 * scale[1] + offset[1],
             q[2] as f32 * scale[2] + offset[2],
         ];
-        out.push(match mode {
+        let mut r = match mode {
             0 => [p[2], p[1], p[0]],
             1 => [p[1], p[2], p[0]],
             _ => p,
-        });
+        };
+        if !r[0].is_finite() || !r[1].is_finite() || !r[2].is_finite() {
+            r = [0.0; 3];
+        }
+        *dst = r;
     }
+}
+
+#[cfg(test)]
+pub(crate) fn decode_format16_vertices(
+    header: &[u32; 8],
+    verts: &[u8],
+    count: usize,
+    stride: usize,
+) -> Vec<[f32; 3]> {
+    let mut out = vec![[0.0f32; 3]; count];
+    decode_format16_vertices_into(header, verts, count, stride, &mut out);
     out
 }
 
@@ -898,23 +1012,13 @@ fn prepare_blas(m: &super::Metal, d: &D3d12BuildDesc, tlas_gen: u64) -> Option<(
             let vsrc = unsafe {
                 std::slice::from_raw_parts(g.tris.vertex_buffer_va as *const u8, vlen)
             };
-            let mut decoded = decode_format16_vertices(&hdr, vsrc, vc, eff_stride as usize);
-            for v in &mut decoded {
-                if !v[0].is_finite() || !v[1].is_finite() || !v[2].is_finite() {
-                    *v = [0.0; 3];
-                }
-            }
-            let bytes = (decoded.len() * 12).max(16);
+            let bytes = (vc * 12).max(16);
             let Some((sh, soff, sptr)) = alloc_staging(m, bytes) else {
                 continue;
             };
-            unsafe {
-                std::ptr::copy_nonoverlapping(
-                    decoded.as_ptr().cast::<u8>(),
-                    sptr,
-                    decoded.len() * 12,
-                );
-            }
+            // SAFETY: `sptr` is 16-byte aligned and holds at least `vc * 12` bytes.
+            let dst = unsafe { std::slice::from_raw_parts_mut(sptr.cast::<[f32; 3]>(), vc) };
+            decode_format16_vertices_into(&hdr, vsrc, vc, eff_stride as usize, dst);
             staging_used += bytes;
             (sh, soff, 12, 0u64)
         } else {
@@ -943,22 +1047,18 @@ fn prepare_blas(m: &super::Metal, d: &D3d12BuildDesc, tlas_gen: u64) -> Option<(
                 let isrc = unsafe {
                     std::slice::from_raw_parts(g.tris.index_buffer_va as *const u8, est)
                 };
-                let Some(decoded) = decode_format53_indices(isrc, tris, swap_corners) else {
-                    continue;
-                };
-                let bytes = (decoded.len() * 2).max(16);
+                let idx_count = tris * 3;
+                let bytes = (idx_count * 2).max(16);
                 let Some((sh, soff, sptr)) = alloc_staging(m, bytes) else {
                     continue;
                 };
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        decoded.as_ptr().cast::<u8>(),
-                        sptr,
-                        decoded.len() * 2,
-                    );
+                // SAFETY: `sptr` is 16-byte aligned and holds at least `idx_count * 2` bytes.
+                let dst = unsafe { std::slice::from_raw_parts_mut(sptr.cast::<u16>(), idx_count) };
+                if !decode_format53_indices_into(isrc, tris, swap_corners, dst) {
+                    continue;
                 }
                 staging_used += bytes;
-                (sh, soff, 1u64, decoded.len() as u64)
+                (sh, soff, 1u64, idx_count as u64)
             } else {
                 let (it, esz) = match g.tris.index_format {
                     57 => (1u64, 2u64), // R16_UINT
@@ -1239,9 +1339,10 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
         let mut compact_candidates: Vec<PendingCompactItem> = Vec::new();
         let (need_count_evict, need_byte_evict) = {
             let cur_bytes = BLAS_TOTAL_BYTES.load(Ordering::Relaxed);
-            // Proactively compact static BLASes once memory reaches 50% of budget.
+            // Proactively compact static BLASes once memory reaches 64 MiB so
+            // outdoor traversal stays tight in Apple Silicon's SLC/L2 cache.
             let want_compact = blas_compact_enabled()
-                && cur_bytes >= budget / 2
+                && cur_bytes >= (64u64 << 20)
                 && pending_compact()
                     .try_lock()
                     .is_ok_and(|st| st.items.is_empty());
@@ -1379,6 +1480,15 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
         if blas_handles.is_empty() {
             return;
         }
+        // Trim trailing inactive dummy slots (`mask == 0`) while preserving
+        // exact `InstanceIndex` for every live instance.
+        while metal_insts.last().is_some_and(|inst| inst.mask == 0) {
+            metal_insts.pop();
+            instance_contribs.pop();
+        }
+        if metal_insts.is_empty() {
+            return;
+        }
         // Skip bit-identical TLAS rebuilds when instances, transforms, masks,
         // instance contributions, and all referenced BLAS handles + epochs match.
         let fp_hash = TlasFingerprint::compute_hash(metal_insts, blas_handle_epochs, instance_contribs);
@@ -1397,7 +1507,7 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
             }
         }
         let byte_len = (metal_insts.len() * std::mem::size_of::<MetalInstanceDesc>()).max(64);
-        let Some((sh, soff, sptr)) = alloc_staging(m, byte_len) else {
+        let Some((sh, soff, sptr)) = alloc_tlas_staging(m, byte_len) else {
             return;
         };
         unsafe {
@@ -1418,6 +1528,7 @@ fn shadow_build_tlas(m: &super::Metal, d: &D3d12BuildDesc) {
             false,
             false,
         ) {
+            stamp_tlas_staging(tlas.tlas_sig, byte_len);
             TLAS_BUILT.fetch_add(1, Ordering::Relaxed);
             TLAS_INSTS_TOTAL.fetch_add(n as u64, Ordering::Relaxed);
             TLAS_MATCHED_TOTAL.fetch_add(matched_insts, Ordering::Relaxed);
@@ -1558,7 +1669,14 @@ mod tests {
             last_used_tlas: AtomicU64::new(1),
         };
         let tlas_entry = TlasEntry {
-            tlas: Tlas { handle: 0, header_handle: 0, header_gpu_va: 0, gpu_resource_id: 0, size: 1024 },
+            tlas: Tlas {
+                handle: 0,
+                header_handle: 0,
+                header_gpu_va: 0,
+                gpu_resource_id: 0,
+                size: 1024,
+                tlas_sig: 0,
+            },
             fingerprint: TlasFingerprint {
                 hash: 0,
                 insts: Vec::new(),
@@ -1587,5 +1705,28 @@ mod tests {
         assert_eq!(native_vertex_format(37), Some((6, 4)));
         assert_eq!(native_vertex_format(35), Some((7, 4)));
         assert_eq!(native_vertex_format(16), None);
+    }
+
+    #[test]
+    fn chunked_staging_ring_waits_only_when_reusing_stamped_chunk() {
+        let mut backing = vec![0u8; 4 * 64];
+        let mut ring = ChunkedStagingRing::<4> {
+            handle: 7,
+            cpu: backing.as_mut_ptr(),
+            chunk_size: 64,
+            cur_chunk: 0,
+            chunk_off: 0,
+            chunk_sig: [0; 4],
+        };
+        let mut waited = Vec::new();
+        for chunk in 0..4u64 {
+            let (_, off, _) = ring.alloc(48, |s| waited.push(s)).expect("alloc");
+            assert_eq!(off, chunk * 64);
+            ring.stamp(chunk + 10, 48);
+        }
+        assert!(waited.is_empty(), "fresh chunks must not wait");
+        let (_, off, _) = ring.alloc(48, |s| waited.push(s)).expect("wrap to chunk 0");
+        assert_eq!(off, 0);
+        assert_eq!(waited, vec![10], "wrapping to chunk 0 must wait only for chunk 0's signal");
     }
 }

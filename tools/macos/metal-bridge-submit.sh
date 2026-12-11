@@ -74,7 +74,11 @@ static NTSTATUS submit(void *p)
             }
         }
         if (rt_event) {
-            u64 rt_cur = atomic_load_explicit(&rt_event_val, memory_order_acquire);
+            // Only wait on in-place BLAS refits that mutate an already-referenced
+            // BLAS handle. New static BLAS builds and async compaction (`kind == 2/3`)
+            // are never read until a TLAS build (`kind == 1`) references them, and
+            // `kind == 1` already waits on `rt_event_val` on `queue`.
+            u64 rt_cur = atomic_load_explicit(&rt_refit_event_val, memory_order_acquire);
             if (!use_compute) {
                 u64 rt_waited = atomic_load_explicit(&rt_event_waited, memory_order_relaxed);
                 if (rt_cur > rt_waited) {
@@ -4123,6 +4127,18 @@ static MTLAccelerationStructureUsage rt_tlas_usage(u64 flags)
     return u;
 }
 
+static MTLAccelerationStructureUsage rt_refit_blas_usage(void)
+{
+    static int fast_build = -1;
+    if (fast_build < 0) {
+        const char *v = getenv("MACBOX_METAL_RT_REFIT_FAST_BUILD");
+        fast_build = (v && strcmp(v, "1") == 0) ? 1 : 0;
+    }
+    return fast_build
+        ? (MTLAccelerationStructureUsageRefit | MTLAccelerationStructureUsagePreferFastBuild)
+        : MTLAccelerationStructureUsageRefit;
+}
+
 static MTLPrimitiveAccelerationStructureDescriptor *make_blas_desc(const struct rt_geom_desc *geoms, u64 count, u64 flags)
 {
     NSMutableArray<MTLAccelerationStructureTriangleGeometryDescriptor *> *arr = [NSMutableArray arrayWithCapacity:(NSUInteger)count];
@@ -4157,9 +4173,7 @@ static MTLPrimitiveAccelerationStructureDescriptor *make_blas_desc(const struct 
     }
     MTLPrimitiveAccelerationStructureDescriptor *desc = [MTLPrimitiveAccelerationStructureDescriptor descriptor];
     desc.geometryDescriptors = arr;
-    desc.usage = (flags & 2)
-        ? (MTLAccelerationStructureUsageRefit | MTLAccelerationStructureUsagePreferFastBuild)
-        : rt_static_blas_usage();
+    desc.usage = (flags & 2) ? rt_refit_blas_usage() : rt_static_blas_usage();
     return desc;
 }
 
@@ -4248,8 +4262,11 @@ static NTSTATUS rt_build(void *p)
         int rt_err_info = error_info_level();
 
         // kind == 5: RT synchronization helper.
-        // flags == 0: non-blocking poll of `rt_event.signaledValue` (returned in `a->as_size`).
-        // flags == 1: wait for pending BLAS (`rt_event`) and TLAS (`rt_tlas_event`) work to finish.
+        // flags == 0: non-blocking poll of `rt_event.signaledValue` (in `a->as_size`)
+        //             and `rt_tlas_event.signaledValue` (in `a->header_gpu_va`).
+        // flags & 1:  wait for all pending BLAS (`rt_event`) and TLAS (`rt_tlas_event`) work.
+        // flags & 2:  wait for `rt_event` to reach `a->count` (or `rt_event_val` if 0).
+        // flags & 4:  wait for `rt_tlas_event` to reach `a->count` (or `rt_tlas_event_val` if 0).
         if (a->kind == 5) {
             if (a->flags & 1) {
                 u64 rv = atomic_load_explicit(&rt_event_val, memory_order_acquire);
@@ -4260,8 +4277,22 @@ static NTSTATUS rt_build(void *p)
                 if (rt_tlas_event && tv > 0 && rt_tlas_event.signaledValue < tv) {
                     [rt_tlas_event waitUntilSignaledValue:tv timeoutMS:500];
                 }
+            } else {
+                if (a->flags & 2) {
+                    u64 rv = a->count ? a->count : atomic_load_explicit(&rt_event_val, memory_order_acquire);
+                    if (rt_event && rv > 0 && rt_event.signaledValue < rv) {
+                        [rt_event waitUntilSignaledValue:rv timeoutMS:500];
+                    }
+                }
+                if (a->flags & 4) {
+                    u64 tv = a->count ? a->count : atomic_load_explicit(&rt_tlas_event_val, memory_order_acquire);
+                    if (rt_tlas_event && tv > 0 && rt_tlas_event.signaledValue < tv) {
+                        [rt_tlas_event waitUntilSignaledValue:tv timeoutMS:500];
+                    }
+                }
             }
             a->as_size = rt_event ? rt_event.signaledValue : 0;
+            a->header_gpu_va = rt_tlas_event ? rt_tlas_event.signaledValue : 0;
             a->ok = 1;
             return 0;
         }
@@ -4401,6 +4432,7 @@ static NTSTATUS rt_build(void *p)
             if (!refits) return 0;
             u64 max_scratch = 256;
             int any_dynamic = 0;
+            int any_refit = 0;
             int any_new = 0;
             NSUInteger valid_n = 0;
             for (u64 i = 0; i < a->count; i++) {
@@ -4429,6 +4461,7 @@ static NTSTATUS rt_build(void *p)
                 jobs[i].as_size = need;
                 jobs[i].ok = 1;
                 if (jobs[i].flags & 2) any_dynamic = 1;
+                if (do_refit) any_refit = 1;
                 refits[valid_n] = (uint8_t)do_refit;
                 valid_n++;
                 [descs addObject:desc];
@@ -4466,6 +4499,10 @@ static NTSTATUS rt_build(void *p)
             u64 sig = 0;
             if (rt_event) {
                 sig = atomic_fetch_add_explicit(&rt_event_val, 1, memory_order_acq_rel) + 1;
+                if (any_refit) {
+                    u64 cur_r = atomic_load_explicit(&rt_refit_event_val, memory_order_relaxed);
+                    while (sig > cur_r && !atomic_compare_exchange_weak_explicit(&rt_refit_event_val, &cur_r, sig, memory_order_release, memory_order_relaxed)) {}
+                }
                 [cb encodeSignalEvent:rt_event value:sig];
             }
             atomic_fetch_add_explicit(&rt_blas_inflight, 1, memory_order_relaxed);
@@ -4495,6 +4532,7 @@ static NTSTATUS rt_build(void *p)
                     return 0;
                 }
             }
+            a->as_size = sig;
             a->ok = 1;
             return 0;
         }
@@ -4603,6 +4641,7 @@ static NTSTATUS rt_build(void *p)
                 tsig = atomic_fetch_add_explicit(&rt_tlas_event_val, 1, memory_order_acq_rel) + 1;
                 [cb encodeSignalEvent:rt_tlas_event value:tsig];
             }
+            a->count = tsig;
             [cb addCompletedHandler:^(id<MTLCommandBuffer> done) {
                 if (done.status == MTLCommandBufferStatusError) {
                     if (error_word) atomic_fetch_add(error_word, 1);
@@ -4642,6 +4681,10 @@ static NTSTATUS rt_build(void *p)
             u64 sig = 0;
             if (rt_event) {
                 sig = atomic_fetch_add_explicit(&rt_event_val, 1, memory_order_acq_rel) + 1;
+                if (do_refit) {
+                    u64 cur_r = atomic_load_explicit(&rt_refit_event_val, memory_order_relaxed);
+                    while (sig > cur_r && !atomic_compare_exchange_weak_explicit(&rt_refit_event_val, &cur_r, sig, memory_order_release, memory_order_relaxed)) {}
+                }
                 [cb encodeSignalEvent:rt_event value:sig];
             }
             atomic_fetch_add_explicit(&rt_blas_inflight, 1, memory_order_relaxed);

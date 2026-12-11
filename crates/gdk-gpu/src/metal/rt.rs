@@ -96,6 +96,7 @@ pub(crate) struct Tlas {
     pub(crate) header_gpu_va: u64,
     pub(crate) gpu_resource_id: u64,
     pub(crate) size: u64,
+    pub(crate) tlas_sig: u64,
 }
 
 /// Registry mapping title virtual addresses of built TLAS/BLAS structures to
@@ -251,10 +252,11 @@ impl Metal {
     }
 
     /// Encodes a batch of BLAS builds/refits into a single command buffer and
-    /// encoder on `rt_queue` with one `rt_event` signal.
-    pub(crate) fn rt_build_blas_batch(&self, jobs: &mut [RtBlasJob], sync: bool) -> bool {
+    /// encoder on `rt_queue` with one `rt_event` signal, returning the signal
+    /// value on success.
+    pub(crate) fn rt_build_blas_batch(&self, jobs: &mut [RtBlasJob], sync: bool) -> Option<u64> {
         if jobs.is_empty() {
-            return false;
+            return None;
         }
         let mut a = RtBuildArgs {
             kind: 4,
@@ -263,7 +265,11 @@ impl Metal {
             flags: u64::from(sync),
             ..Default::default()
         };
-        unsafe { self.bridge.call(Call::RtBuild, &mut a) == 0 && a.ok != 0 }
+        if unsafe { self.bridge.call(Call::RtBuild, &mut a) } == 0 && a.ok != 0 {
+            Some(a.as_size)
+        } else {
+            None
+        }
     }
 
     /// Phase 1 of non-blocking BLAS compaction: enqueues one command buffer on
@@ -323,8 +329,37 @@ impl Metal {
         a.as_size
     }
 
+    /// Waits only for `rt_event` (async BLAS queue) to reach `target`.
+    pub(crate) fn rt_wait_blas(&self, target: u64) {
+        if target == 0 {
+            return;
+        }
+        let mut a = RtBuildArgs {
+            kind: 5,
+            flags: 2,
+            count: target,
+            ..Default::default()
+        };
+        let _ = unsafe { self.bridge.call(Call::RtBuild, &mut a) };
+    }
+
+    /// Waits only for `rt_tlas_event` (TLAS builds on main queue) to reach `target`.
+    pub(crate) fn rt_wait_tlas(&self, target: u64) {
+        if target == 0 {
+            return;
+        }
+        let mut a = RtBuildArgs {
+            kind: 5,
+            flags: 4,
+            count: target,
+            ..Default::default()
+        };
+        let _ = unsafe { self.bridge.call(Call::RtBuild, &mut a) };
+    }
+
     /// Waits for in-flight BLAS (`rt_event`) and TLAS (`rt_tlas_event`) work to
-    /// complete (used only when the RT staging ring wraps).
+    /// complete.
+    #[allow(dead_code)]
     pub(crate) fn rt_wait_idle(&self) {
         let mut a = RtBuildArgs {
             kind: 5,
@@ -374,6 +409,7 @@ impl Metal {
             header_gpu_va: a.header_gpu_va,
             gpu_resource_id: a.gpu_resource_id,
             size: a.as_size,
+            tlas_sig: a.count,
         })
     }
 }
@@ -662,7 +698,10 @@ mod tests {
             RtBlasJob { geoms_ptr: g_snorm.as_ptr() as u64, geom_count: 1, ..Default::default() },
             RtBlasJob { geoms_ptr: g_unorm.as_ptr() as u64, geom_count: 1, ..Default::default() },
         ];
-        assert!(m.rt_build_blas_batch(&mut jobs, true), "batched BLAS build must succeed");
+        let batch_sig = m
+            .rt_build_blas_batch(&mut jobs, true)
+            .expect("batched BLAS build must succeed");
+        m.rt_wait_blas(batch_sig);
         for job in &jobs {
             assert_eq!(job.ok, 1);
             assert_ne!(job.handle, 0);

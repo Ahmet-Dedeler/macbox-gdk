@@ -86,6 +86,7 @@ static u64 queue_order_seq;
 static id<MTLSharedEvent> rt_event;
 static id<MTLSharedEvent> rt_tlas_event;
 static _Atomic u64 rt_event_val = 0;
+static _Atomic u64 rt_refit_event_val = 0;
 static _Atomic u64 rt_event_waited = 0;
 static _Atomic u64 rt_tlas_event_val = 0;
 static _Atomic u64 rt_blas_inflight = 0;
