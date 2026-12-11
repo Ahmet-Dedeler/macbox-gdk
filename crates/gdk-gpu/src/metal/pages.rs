@@ -1100,12 +1100,22 @@ mod tests {
         let (live, _) = unmap(id_a, va, 1 << 16, |_, _| None);
         assert!(live && unmap_pair(id_b));
         let after_unmap = (read(id_a), read(id_b));
+        let free_before = {
+            let o = owners();
+            (o.free.contains(&id_a), o.free.contains(&id_b))
+        };
         free_ids(&[id_a, id_b]);
+        let free_after = {
+            let o = owners();
+            (o.free.contains(&id_a), o.free.contains(&id_b))
+        };
         let after_free = (read(id_a), read(id_b));
         forget(&t);
         drop(t);
         assert_eq!(after_unmap, ([(gpu_a, 1 << 16); 2], [(gpu_b, 4096); 2]));
+        assert_eq!(free_before, (false, false), "unmapped ids cannot be reused yet");
         assert_eq!(after_free, ([(0, 0); 2], [(0, 0); 2]));
+        assert_eq!(free_after, (true, true), "freed ids may be reused");
     }
 
     #[test]
