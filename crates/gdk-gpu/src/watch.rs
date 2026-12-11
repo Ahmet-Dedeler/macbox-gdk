@@ -6523,6 +6523,43 @@ pub(crate) mod tests {
         title_memory_remapped(alias_c, PAGE);
     }
 
+    /// Distant pages sharing a bucket must still be tracked independently.
+    #[test]
+    fn distant_pages_sharing_a_watch_bucket_stay_independent() {
+        let span = (WATCHED_BUCKETS_LEN + 1) * PAGE;
+        // Reserve address space only; commit the two pages used by the test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), span, MEM_RESERVE | MEM_WRITE_WATCH, PAGE_READWRITE) } as usize;
+        assert_ne!(base, 0, "reserve synthetic address space");
+        let other = base + WATCHED_BUCKETS_LEN * PAGE;
+        for at in [base, other] {
+            let committed = unsafe { VirtualAlloc(at as *const _, PAGE, MEM_COMMIT, PAGE_READWRITE) };
+            assert_eq!(committed as usize, at, "commit synthetic page");
+        }
+        let a = track(base, PAGE, false).expect("first tracker");
+        let b = track(other, PAGE, false).expect("second tracker");
+        assert_eq!(a.take(base, base + PAGE), [(base, base + PAGE)]);
+        assert_eq!(b.take(other, other + PAGE), [(other, other + PAGE)]);
+        assert!(a.clean() && b.clean() && read_only(base) && read_only(other));
+        {
+            let _w = writing(base, PAGE);
+            assert!(writable(base));
+            unsafe { (base as *mut u8).write_volatile(1) };
+        }
+        assert!(!a.clean(), "the written page is dirty");
+        assert!(b.clean() && read_only(other), "the distant page remains clean and guarded");
+        drop(a);
+        {
+            let _w = writing(other, PAGE);
+            assert!(writable(other), "the remaining tracked page must be opened");
+            unsafe { (other as *mut u8).write_volatile(2) };
+        }
+        assert!(!b.clean(), "the remaining page is still watched");
+        drop(b);
+        title_memory_remapped(base, PAGE);
+        title_memory_remapped(other, PAGE);
+        assert_ne!(unsafe { VirtualFree(base as *mut _, 0, MEM_RELEASE) }, 0);
+    }
+
     /// `WATCHED_BUCKETS` must maintain exact low-32 (holder + alias-to-holder)
     /// and high-32 (protected) refcounts across track, alias, guard, fault,
     /// remap, and drop without leaking counts or missing watched/protected pages.
