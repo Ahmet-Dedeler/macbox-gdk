@@ -4506,7 +4506,10 @@ static void configure(IRCompiler *compiler, uint64_t extra, int need_fp64, int m
     if (ir.Yield) ir.Yield(compiler, yield, yield ? 3 : 0, yield ? 128 : 0, yield ? 2048 : 0);
     if (ir.GloballyCoherent) ir.GloballyCoherent(compiler, fast == 2 ? 0 : 1);
     if (ir.FP64Emulation) ir.FP64Emulation(compiler, (fast == 2 || !need_fp64) ? 0 : 1);
-    if (ir.FloatToUnorm) ir.FloatToUnorm(compiler, (is_compute || is_vertex) ? 0 : 1);
+    // Keep FloatToUnorm enabled on compute pipelines too: compute post-process,
+    // tonemap, and UAV-writing shaders store HDR floats into UNORM targets and
+    // need D3D12's NaN -> 0.0 / out-of-range clamp semantics.
+    if (ir.FloatToUnorm) ir.FloatToUnorm(compiler, is_vertex ? 0 : 1);
     if (ir.PayloadReadWA) ir.PayloadReadWA(compiler, (is_compute || is_vertex || is_fragment) ? 0 : 1);
     if (ir.ShaderDetection) ir.ShaderDetection(compiler, family >= 1008);
 }
@@ -4547,8 +4550,11 @@ static NSString *ir_cache_key(u64 dxil, u64 len, int mode, int dual)
     uint32_t hdr[3] = {(uint32_t)mode, (uint32_t)dual, (uint32_t)gpu_family};
     CC_SHA256_Update(&ctx, hdr, sizeof(hdr));
     uint64_t flags = ir_compat_flags() | ir_checked(dxil, len);
-    if (mode == COMPUTE_PLAIN) flags &= ~(uint64_t)(2 | 8 | 16);
-    else if (mode == FRAGMENT_PLAIN) flags &= ~(uint64_t)(2 | 16);
+    if (mode == COMPUTE_PLAIN) {
+        flags &= ~(uint64_t)(2 | 8 | 16);
+        uint32_t f2u = 1;
+        CC_SHA256_Update(&ctx, &f2u, sizeof(f2u));
+    } else if (mode == FRAGMENT_PLAIN) flags &= ~(uint64_t)(2 | 16);
     else if (mode == VERTEX_PLAIN) flags &= ~(uint64_t)8;
     CC_SHA256_Update(&ctx, &flags, sizeof(flags));
     int fast = fast_ir_mode();

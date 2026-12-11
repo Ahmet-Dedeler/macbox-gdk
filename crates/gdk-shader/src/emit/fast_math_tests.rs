@@ -576,3 +576,54 @@ fn daz_and_finite_non_neg_optimize_legacy_mul_omod_and_guarded_writes() {
         g_fast.shape.instructions,
     );
 }
+
+#[test]
+fn med3_with_float_consumer_keeps_nan_guard_unless_inputs_are_finite() {
+    let both = Mac { fast_math: true, ..flush() };
+    // Unknown inputs: `v_med3_f32 v0, v1, v2, v3` -> `v_add_f32 v0, 0, v0`.
+    // Because inputs may be NaN, the NaN -> min select must remain even when
+    // `v_med3_f32`'s only consumer is a float VALU op.
+    let v_med3 = |dst: u32, s0: u32, s1: u32, s2: u32| -> [u32; 2] {
+        [
+            0xD400_0000 | (0x157 << 16) | dst,
+            (s0 & 0x1FF) | ((s1 & 0x1FF) << 9) | ((s2 & 0x1FF) << 18),
+        ]
+    };
+    let unknown_med3 = [
+        v_med3(0, 256 + 1, 256 + 2, 256 + 3)[0],
+        v_med3(0, 256 + 1, 256 + 2, 256 + 3)[1],
+        vop2(0x03, 0, ZERO, 0), // v_add_f32 v0, 0, v0
+    ];
+    let unk_both = lowered(&unknown_med3, both);
+    // All three operands known finite (from `saturate` / constants):
+    // `v_add_f32_e64 v1, v1, v2 clamp` -> `v_med3_f32 v0, 0.0, 1.0, v1` -> `v_add_f32 v0, 0, v0`.
+    let finite_med3 = [
+        0xD503_8001, // v_add_f32_e64 v1, v1, v2 clamp (finite)
+        (256 + 1) | ((256 + 2) << 9),
+        v_med3(0, 128, 242, 256 + 1)[0], // v_med3_f32 v0, 0, 1.0, v1
+        v_med3(0, 128, 242, 256 + 1)[1],
+        vop2(0x03, 0, ZERO, 0), // v_add_f32 v0, 0, v0
+    ];
+    let fin_both = lowered(&finite_med3, both);
+    // Finite inputs elide the 4-instruction `least + uno + uno + or + select` NaN guard.
+    assert!(
+        unk_both.shape.instructions > fin_both.shape.instructions,
+        "unknown-input med3 must keep its NaN guard (unk={} vs fin={})",
+        unk_both.shape.instructions,
+        fin_both.shape.instructions,
+    );
+
+    // `v_max_f32` feeding `v_rcp_f32` (sign-of-zero sensitive: 1/-0.0 == -Inf)
+    // must NOT take the bare unsigned-zero `float_only_consumers` shortcut.
+    let vop1 = |op: u32, d: u32, s0: u32| 0x7E00_0000 | (d << 17) | (op << 9) | s0;
+    let max_to_rcp = [
+        vop2(V_MAX_F32, 0, vg(1), 2),
+        vop1(0x2A, 0, 256), // v_rcp_f32 v0, v0
+    ];
+    let rcp_off = lowered(&max_to_rcp, flush());
+    let rcp_fast = lowered(&max_to_rcp, both);
+    assert_eq!(
+        rcp_fast.shape.instructions, rcp_off.shape.instructions,
+        "v_max_f32 -> v_rcp_f32 must preserve signed-zero ordering"
+    );
+}

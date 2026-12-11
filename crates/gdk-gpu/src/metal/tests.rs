@@ -1860,6 +1860,173 @@ fn f16_host_packed_fma_matches_software_within_ulp_bound() {
     }
 }
 
+/// Regression test for `v_med3_f32` followed by a float-only consumer under
+/// `MACBOX_FAST_MATH=1`: RDNA2 defines `v_med3_f32` with any NaN operand as
+/// `min(a, b, c)` (so `clamp(NaN, 0.0, 65504.0)` yields `0.0`), not `65504.0`.
+#[cfg(macbox_dxc_metal)]
+#[test]
+fn med3_with_float_consumer_sanitizes_nan_under_fast_math() {
+    use gdk_shader::emit::{self, Options};
+    use gdk_shader::emit::root::{Visibility, with_root_signature};
+    use gdk_shader::native::{ComputeIo, StageIo};
+    use gdk_shader::{Container, HwStage, NativeProgram, ResourceType, RootParam, RootType, UsedResource};
+
+    let name = "med3_with_float_consumer_sanitizes_nan_under_fast_math";
+    let Some(m) = bridge(name) else { return };
+
+    let s_mov_b32 = |sdst: u8, src0: u32| 0xBE80_0000 | (sdst as u32) << 16 | 0x03 << 8 | src0;
+    let vop2 = |op: u32, vdst: u8, vsrc1: u8, src0: u32| {
+        (op << 25) | ((vdst as u32) << 17) | ((vsrc1 as u32) << 9) | src0
+    };
+    let vop3 = |op: u32, vdst: u8, s0: u32, s1: u32, s2: u32| -> [u32; 2] {
+        [
+            0xD400_0000 | (op << 16) | u32::from(vdst),
+            (s0 & 0x1FF) | ((s1 & 0x1FF) << 9) | ((s2 & 0x1FF) << 18),
+        ]
+    };
+    let s_load_x4 = |sdst: u8, sbase: u8, byte_off: u32| -> [u32; 2] {
+        [
+            0x3D << 26 | 0x02 << 18 | (u32::from(sdst) << 6) | (u32::from(sbase) >> 1),
+            (125 << 25) | (byte_off & 0x001f_ffff),
+        ]
+    };
+    let mubuf = |op: u32, vaddr: u8, vdata: u8, srsrc: u8| -> [u32; 2] {
+        [
+            0xE000_0000 | (op << 18) | (1 << 12),
+            u32::from(vaddr) | (u32::from(vdata) << 8) | ((u32::from(srsrc) >> 2) << 16) | (128 << 24),
+        ]
+    };
+
+    let mut empty_dxbc = Vec::with_capacity(32);
+    empty_dxbc.extend_from_slice(b"DXBC");
+    empty_dxbc.extend_from_slice(&[0u8; 16]);
+    empty_dxbc.extend_from_slice(&1u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&32u32.to_le_bytes());
+    empty_dxbc.extend_from_slice(&0u32.to_le_bytes());
+    let container_in = Container::parse(&empty_dxbc).expect("empty dxbc");
+
+    // Each lane `tid` reads 4 dwords `(a, b, c, _)` from SRV at `tid * 16`,
+    // runs `v_med3_f32 v3, v3, v4, v5`, feeds it to a float-only consumer
+    // (`v_add_f32 v3, 0, v3`), and stores `v3` to UAV at `tid * 4`.
+    let mut words = vec![
+        s_mov_b32(5, 0x80),
+        s_load_x4(8, 4, 0)[0],
+        s_load_x4(8, 4, 0)[1],
+        s_load_x4(12, 4, 32)[0],
+        s_load_x4(12, 4, 32)[1],
+        vop2(0x1A, 1, 0, 128 + 4), // v1 = tid << 4 (16 bytes/lane)
+        vop2(0x1A, 2, 0, 128 + 2), // v2 = tid << 2 (4 bytes/lane)
+        mubuf(0x0f, 1, 3, 8)[0],   // buffer_load_dwordx4 v[3:6], v1, s[8:11], 0 offen
+        mubuf(0x0f, 1, 3, 8)[1],
+        vop3(0x157, 3, 256 + 3, 256 + 4, 256 + 5)[0], // v_med3_f32 v3, v3, v4, v5
+        vop3(0x157, 3, 256 + 3, 256 + 4, 256 + 5)[1],
+        vop2(0x03, 3, 3, 128),     // v_add_f32 v3, 0, v3 (float-only consumer!)
+    ];
+    words.extend(mubuf(0x1c, 2, 3, 12)); // buffer_store_dword v3, v2, s[12:15], 0 offen
+    words.push(0xBF81_0000);
+
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 16,
+        layout: vec![
+            RootParam { root: RootType::Constants, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 0, slot: 0 },
+            RootParam { root: RootType::Table, table_offset_dwords: 0, sgprs: 1, base_register: 0, user_data: 4, slot: 1 },
+        ],
+        used: vec![
+            UsedResource { kind: ResourceType::Srv, root: RootType::Table, table_offset_dwords: 0, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+            UsedResource { kind: ResourceType::Uav, root: RootType::Table, table_offset_dwords: 8, lower_bound: 0, stride: 0, dwords: 4, user_data: 4, slot: 1 },
+        ],
+        io: StageIo::Cs(ComputeIo { rsrc2: (7 << 1) | (1 << 7), threads: [32, 1, 1] }),
+        code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    let ir = gdk_shader::ir::build(&native.code, false, 16).expect("med3 ir");
+    let st = gdk_shader::structure::structure(&ir).expect("med3 st");
+    let res = gdk_shader::resource::track(&ir, &native.layout, HwStage::Cs, Some(&st)).expect("med3 res");
+    let io = gdk_shader::io::raise(&ir, &native).expect("med3 io");
+    let opts = Options {
+        host_wave32: true,
+        narrow_waves: true,
+        fast_math: true,
+        fast_flush: true,
+        ..Default::default()
+    };
+    let sh = emit::emit_with(&container_in, &native, &ir, &st, &io, &res, opts).expect("emit med3");
+    let built = crate::pipeline::layout::layout(&[(&sh, Visibility::All)], true, true);
+    let cont = with_root_signature(&sh.dxil, &built.root.serialize()).expect("sig");
+    let pipe = match m.compute_pipeline(&cont, false) {
+        Ok(p) => p,
+        Err(e) if e.contains("MACBOX_MSC_LIB") => {
+            println!("SKIPPED {name}: {e}");
+            return;
+        }
+        Err(e) => panic!("med3 pipeline failed: {e}"),
+    };
+
+    let f = f32::to_bits;
+    let nan = f32::NAN.to_bits();
+    let max_hdr = f(65504.0);
+    let cases: &[([u32; 4], Option<f32>)] = &[
+        // All 6 permutations of (0.0, 65504.0, NaN): RDNA2 returns 0.0 (NOT 65504.0).
+        ([f(0.0), max_hdr, nan, 0], Some(0.0)),
+        ([max_hdr, f(0.0), nan, 0], Some(0.0)),
+        ([nan, max_hdr, f(0.0), 0], Some(0.0)),
+        ([max_hdr, nan, f(0.0), 0], Some(0.0)),
+        ([f(0.0), nan, max_hdr, 0], Some(0.0)),
+        ([nan, f(0.0), max_hdr, 0], Some(0.0)),
+        // Two NaNs: sole non-NaN operand.
+        ([nan, f(5.0), nan, 0], Some(5.0)),
+        ([nan, nan, f(-2.0), 0], Some(-2.0)),
+        ([f(7.0), nan, nan, 0], Some(7.0)),
+        // Three NaNs: NaN.
+        ([nan, nan, nan, 0], None),
+        // Normal medians.
+        ([f(1.0), f(2.0), f(3.0), 0], Some(2.0)),
+        ([max_hdr, f(0.0), f(42.0), 0], Some(42.0)),
+    ];
+
+    let heap = Memory::new(0x1_0000);
+    let wh = m.wrap(heap.at, heap.len).expect("wrap heap");
+    let in_buf = m.new_buffer(32 * 16).expect("in_buf");
+    let out_buf = m.new_buffer(32 * 4).expect("out_buf");
+    // SAFETY: newly allocated shared buffer.
+    let in_words = unsafe { std::slice::from_raw_parts_mut(in_buf.cpu as *mut u32, 32 * 4) };
+    for (i, &(c, _)) in cases.iter().enumerate() {
+        in_words[i * 4..i * 4 + 4].copy_from_slice(&c);
+    }
+    // SAFETY: `heap` holds well over 2 Entries.
+    unsafe {
+        let e = heap.at.cast::<Entry>();
+        e.add(0).write(Entry { gpu: in_buf.gpu, view: 0, metadata: (32 * 16) as u64 });
+        e.add(1).write(Entry { gpu: out_buf.gpu, view: 0, metadata: (32 * 4) as u64 });
+    }
+    let mut s = Stream::default();
+    s.dispatch(pipe.handle, pipe.threads, (wh.handle, 0), &[0u8; 64], [1, 1, 1]);
+    s.barrier();
+    let ser = m.submit(&mut s).expect("submit med3");
+    assert!(m.wait(ser, Duration::from_secs(5)) >= ser);
+
+    // SAFETY: GPU finished.
+    let out_words = unsafe { std::slice::from_raw_parts(out_buf.cpu as *const u32, cases.len()) };
+    for (i, (&(inp, expect), &got)) in cases.iter().zip(out_words.iter()).enumerate() {
+        let got_f = f32::from_bits(got);
+        match expect {
+            Some(want) => assert_eq!(
+                got_f,
+                want,
+                "case {i}: v_med3_f32({:?}, {:?}, {:?}) + 0.0 = {got_f} ({got:#010x}), want {want}",
+                f32::from_bits(inp[0]),
+                f32::from_bits(inp[1]),
+                f32::from_bits(inp[2]),
+            ),
+            None => assert!(got_f.is_nan(), "case {i}: expected NaN, got {got_f}"),
+        }
+    }
+    for h in [pipe.handle, in_buf.handle, out_buf.handle, wh.handle] {
+        m.release(h);
+    }
+}
+
 #[cfg(macbox_dxc_metal)]
 #[test]
 fn msaa_resolve_resolves_4x_color_target_direct_and_non_rt_fallback() {

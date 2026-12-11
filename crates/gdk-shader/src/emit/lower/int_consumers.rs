@@ -54,10 +54,6 @@ impl ValueReaders {
                             | "v_max3_f32"
                             | "v_min3_f32"
                             | "v_med3_f32"
-                            | "v_rcp_f32"
-                            | "v_rsq_f32"
-                            | "v_sqrt_f32"
-                            | "v_log_f32"
                             | "v_exp_f32"
                             | "v_sin_f32"
                             | "v_cos_f32"
@@ -118,7 +114,23 @@ impl Lower<'_> {
                 let lo = mm(self, false, a, b);
                 let hi = mm(self, true, a, b);
                 let t = mm(self, false, hi, c);
-                mm(self, true, lo, t)
+                let median = mm(self, true, lo, t);
+                // RDNA2 `v_med3_f32` returns `min(a, b, c)` whenever any operand is
+                // NaN (shaders rely on `clamp(radiance, 0.0, max)` to zero NaNs).
+                // Bare 4-op FMin/FMax skips NaN and returns `max` in 4 of 6 operand
+                // orders, so keep the NaN -> least select unless all three inputs
+                // are statically known finite.
+                if self.is_finite(a) && self.is_finite(b) && self.is_finite(c) {
+                    median
+                } else {
+                    let least = mm(self, false, lo, c);
+                    let ab = self.s.m.cmp(self.cur, pred::UNO, a, b);
+                    let nan3 = self.s.m.cmp(self.cur, pred::UNO, c, c);
+                    let nan = self.s.m.bin(self.cur, Bin::Or, ab, nan3);
+                    let r = self.s.m.select(self.cur, nan, least, median);
+                    self.note_flushed(r);
+                    r
+                }
             }
             _ => self.med3(a, b, c),
         }
