@@ -599,8 +599,8 @@ pub(crate) fn added(va: u64, len: u64, gpu: u64) -> Option<u32> {
 
 /// Wrap `id` (`len` bytes at `va`) is gone: the pages it held go to the
 /// wrap `best` finds holding most of each (page start and end, from the
-/// wraps left: its id and the bytes of the page it holds), else to none,
-/// and its pair is cleared. Returns `(was_live, was_exposed)`: `was_live`
+/// wraps left: its id and the bytes of the page it holds), else to none.
+/// Its pair remains until [`free_ids`]. Returns `(was_live, was_exposed)`: `was_live`
 /// means the caller must return `id` via [`free_ids`]; `was_exposed` means
 /// at least one page of this wrap was named in a page table so in-flight
 /// GPU shaders may have indexed it.
@@ -652,8 +652,8 @@ pub(crate) fn add_pair(gpu: u64, len: u64) -> Option<u32> {
     Some(id)
 }
 
-/// Clears a pair slot allocated by [`add_pair`]; returns `true` when the
-/// caller must return `id` via [`free_ids`] once in-flight GPU work finishes.
+/// Unmaps a pair slot allocated by [`add_pair`]; returns `true` when the
+/// caller must clear and return `id` via [`free_ids`] once in-flight GPU work finishes.
 pub(crate) fn unmap_pair(id: u32) -> bool {
     let mut o = owners();
     if o.ids.get(id as usize).copied().flatten().is_none() {
@@ -1078,6 +1078,44 @@ mod tests {
         let _ = unmap(id1, va_uncovered_wrap, 0x2_0000, |_, _| None);
         let _ = unmap(id2, va_covered_wrap, 0x1_0000, |_, _| None);
         free_ids(&[id1, id2]);
+    }
+
+    /// Pairs remain usable until the caller has drained work and frees their ids.
+    #[test]
+    fn unmapped_pairs_stay_live_until_their_ids_are_freed() {
+        assert!(super::super::metal().is_some(), "Metal bridge required");
+        let mut entries = vec![Entry::default(); PAIR_ENTRIES as usize];
+        let t = table(entries.as_mut_ptr(), 0).expect("table");
+        let va = 0x86_0000_0000u64;
+        let gpu_a = 0x35_0000_0000u64;
+        let gpu_b = 0x36_0000_0000u64;
+        let id_a = added(va, 1 << 16, gpu_a).expect("wrap id");
+        let id_b = add_pair(gpu_b, 4096).expect("span id");
+        let read = |id: u32| {
+            let start = (t.first() + 2 * id) as usize;
+            [(entries[start].gpu, entries[start].metadata), (entries[start + 1].gpu, entries[start + 1].metadata)]
+        };
+        assert_eq!(read(id_a), [(gpu_a, 1 << 16); 2]);
+        assert_eq!(read(id_b), [(gpu_b, 4096); 2]);
+        let (live, _) = unmap(id_a, va, 1 << 16, |_, _| None);
+        assert!(live && unmap_pair(id_b));
+        let after_unmap = (read(id_a), read(id_b));
+        let free_before = {
+            let o = owners();
+            (o.free.contains(&id_a), o.free.contains(&id_b))
+        };
+        free_ids(&[id_a, id_b]);
+        let free_after = {
+            let o = owners();
+            (o.free.contains(&id_a), o.free.contains(&id_b))
+        };
+        let after_free = (read(id_a), read(id_b));
+        forget(&t);
+        drop(t);
+        assert_eq!(after_unmap, ([(gpu_a, 1 << 16); 2], [(gpu_b, 4096); 2]));
+        assert_eq!(free_before, (false, false), "unmapped ids cannot be reused yet");
+        assert_eq!(after_free, ([(0, 0); 2], [(0, 0); 2]));
+        assert_eq!(free_after, (true, true), "freed ids may be reused");
     }
 
     #[test]
