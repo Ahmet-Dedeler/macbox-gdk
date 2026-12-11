@@ -1312,11 +1312,12 @@ static void commit_residency_added(int measure, u64 *cnt_out, u64 *ns_out, u64 *
 
 static int eager_residency_commit_on(void)
 {
-    static int cached = -1;
-    if (cached < 0) {
+    static int cached;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
         const char *v = getenv("MACBOX_METAL_EAGER_RESIDENCY_COMMIT");
         cached = !(v && strcmp(v, "0") == 0);
-    }
+    });
     return cached;
 }
 
