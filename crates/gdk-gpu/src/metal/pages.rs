@@ -599,8 +599,8 @@ pub(crate) fn added(va: u64, len: u64, gpu: u64) -> Option<u32> {
 
 /// Wrap `id` (`len` bytes at `va`) is gone: the pages it held go to the
 /// wrap `best` finds holding most of each (page start and end, from the
-/// wraps left: its id and the bytes of the page it holds), else to none,
-/// and its pair is cleared. Returns `(was_live, was_exposed)`: `was_live`
+/// wraps left: its id and the bytes of the page it holds), else to none.
+/// Its pair remains until [`free_ids`]. Returns `(was_live, was_exposed)`: `was_live`
 /// means the caller must return `id` via [`free_ids`]; `was_exposed` means
 /// at least one page of this wrap was named in a page table so in-flight
 /// GPU shaders may have indexed it.
@@ -652,8 +652,8 @@ pub(crate) fn add_pair(gpu: u64, len: u64) -> Option<u32> {
     Some(id)
 }
 
-/// Clears a pair slot allocated by [`add_pair`]; returns `true` when the
-/// caller must return `id` via [`free_ids`] once in-flight GPU work finishes.
+/// Unmaps a pair slot allocated by [`add_pair`]; returns `true` when the
+/// caller must clear and return `id` via [`free_ids`] once in-flight GPU work finishes.
 pub(crate) fn unmap_pair(id: u32) -> bool {
     let mut o = owners();
     if o.ids.get(id as usize).copied().flatten().is_none() {
