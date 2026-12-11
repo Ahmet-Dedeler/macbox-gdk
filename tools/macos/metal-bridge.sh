@@ -73,7 +73,7 @@ typedef uint32_t NTSTATUS;
 typedef uint64_t u64;
 
 // Raised whenever an entry, an argument struct or a stream command changes.
-#define ABI 31
+#define ABI 32
 
 static id<MTLDevice> device;
 static id<MTLCommandQueue> queue;
@@ -5785,7 +5785,7 @@ enum {
     K_FG_SNAPSHOT = 30, // depth, motion, width | height << 32, mv scale x|y, near|far, fov|dt (float bits),
                      // flags (bit0 depth reversed, bit1 reset, bit2 unorm motion); MACBOX_FG_AUTO=1
     K_RESOLVE = 29, // src tex, src_lvl | src_slc<<16, dst tex, dst_lvl | dst_slc<<16, format (0: src), flags (bit0: depth)
-    K_FG_PREUI = 32, // texture, width | height << 32, flags (1 before the pass, 2 by shape); MACBOX_FG_AUTO_UI=mask
+    K_FG_PREUI = 34, // texture, width | height << 32, flags (1 before the pass, 2 by shape); MACBOX_FG_AUTO_UI=mask
     K_METALFX_INTERPOLATE = 31, // flags, color, prev_color, depth, motion, ui, output, mv_scale, jitter, dt|near, far|fov, aspect, pad
     K_EXPAND_RECTS_INDIRECT = 26, // slot, src_buf, src_off, stride, max_rects, elems_len, elems...
     K_DETILE_UPLOAD = 32, // src_buf, src_off, dst_tex, packed_meta, pitch_blocks, tail_x|tail_y, elem_w|elem_h, row_start, dst_row_bytes, ox, oy, sw, sh

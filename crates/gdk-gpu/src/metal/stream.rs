@@ -75,7 +75,7 @@ pub(crate) enum Kind {
     /// `MACBOX_FG_AUTO=1`, `MACBOX_FG_AUTO_UI=mask` (`crate::fg_auto`): copy
     /// the presented texture as the pass that just ended left it, before the
     /// title draws its UI into it, for frame interpolation without the UI.
-    FgPreUi = 32,
+    FgPreUi = 34,
     /// MetalFX Frame Interpolation (`MTLFXFrameInterpolator`, macOS 26+):
     /// generates an intermediate frame from `prev_color` and `color` using
     /// depth, motion vectors, and an optional crisp UI overlay.
