@@ -296,6 +296,13 @@ const TLAS_STAGING_CHUNKS: usize = 4;
 const TLAS_STAGING_CHUNK_SIZE: usize = 1 << 20;
 const TLAS_STAGING_SIZE: usize = TLAS_STAGING_CHUNKS * TLAS_STAGING_CHUNK_SIZE;
 
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_UPDATE`.
+const BUILD_FLAG_ALLOW_UPDATE: u32 = 0x1;
+/// `D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE`.
+/// `0x2` is `ALLOW_COMPACTION`, which says nothing about whether the build
+/// updates the structure already at the destination.
+const BUILD_FLAG_PERFORM_UPDATE: u32 = 0x20;
+
 /// Returns true if `[va, va + len)` is committed readable memory in the title's
 /// address space (`VirtualQuery`), preventing access violations on GPU-only or
 /// unmapped addresses. Uses a per-TLAS-epoch 16-entry thread-local region cache
@@ -1131,8 +1138,8 @@ fn prepare_blas(m: &super::Metal, d: &D3d12BuildDesc, tlas_gen: u64) -> Option<(
         BLAS_CPU_US.fetch_add(t0.elapsed().as_micros() as u64, Ordering::Relaxed);
         return None;
     }
-    let allow_refit = (d.inputs.flags & 1) != 0;
-    let perform_update = (d.inputs.flags & 2) != 0;
+    let allow_refit = (d.inputs.flags & BUILD_FLAG_ALLOW_UPDATE) != 0;
+    let perform_update = (d.inputs.flags & BUILD_FLAG_PERFORM_UPDATE) != 0;
     let (refit_handle, refit_lease) = if perform_update {
         let existing = blas_map()
             .read()
